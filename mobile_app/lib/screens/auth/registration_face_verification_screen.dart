@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:camera/camera.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
 import 'package:image/image.dart' as img;
 import 'package:path_provider/path_provider.dart';
@@ -13,7 +14,7 @@ import '../../models/liveness_challenge.dart';
 import '../../services/registration_service.dart';
 import '../home/home_screen.dart';
 
-enum RegistrationLivenessStep { lookCenter, turn, verifying, passed, failed }
+enum RegistrationLivenessStep { lookCenter, flashing, turn, verifying, passed, failed }
 
 class _RawStreamFrame {
   final Uint8List plane0;
@@ -140,7 +141,10 @@ class _RegistrationFaceVerificationScreenState
     extends State<RegistrationFaceVerificationScreen>
     with SingleTickerProviderStateMixin {
   static const double _requiredTurnAngle = 14.0;
-  static const int _colorHoldMs = 380;
+  static const double _maxFlashMovementYaw = 12.0;
+  static const int _requiredSteadyFrames = 6;
+  static const int _flashGapMs = 150;
+  static const int _colorHoldMs = 360;
 
   CameraController? _camera;
   CameraDescription? _frontCamera;
@@ -162,13 +166,13 @@ class _RegistrationFaceVerificationScreenState
   double _turnProgress = 0.0;
 
   String? _hint;
+  String? _notice;
   String? _error;
 
   Color _overlayFlashColor = Colors.transparent;
-  Timer? _flashTimer;
-  int _flashCycleIndex = 0;
   int _activeFlashStep = -1;
-  DateTime? _flashShownAt;
+  bool _inFlashGap = false;
+  DateTime? _flashPhaseStartedAt;
 
   List<String> _flashColorNames = const ['red', 'green', 'blue'];
 
@@ -211,6 +215,41 @@ class _RegistrationFaceVerificationScreenState
       default:
         return const Color(0xFFFF0000);
     }
+  }
+
+  /// Checks ambient brightness & screen glare (specular blowout typical of video replay)
+  String? _inspectFrameGlareAndLighting(CameraImage image) {
+    final plane = image.planes.first.bytes;
+    if (plane.isEmpty) return null;
+
+    final bool isBgra = image.format.group == ImageFormatGroup.bgra8888;
+    final int step = isBgra ? 64 : 16;
+
+    int samples = 0;
+    int sumLuma = 0;
+    int blownOutPixels = 0;
+
+    for (int i = 0; i + 2 < plane.length; i += step) {
+      final int luma = isBgra
+          ? ((plane[i + 2] * 77 + plane[i + 1] * 150 + plane[i] * 29) >> 8)
+          : plane[i];
+      sumLuma += luma;
+      if (luma >= 248) blownOutPixels++;
+      samples++;
+    }
+
+    if (samples == 0) return null;
+
+    final double avgLuma = sumLuma / samples;
+    final double glareRatio = blownOutPixels / samples;
+
+    if (avgLuma < 38.0) {
+      return 'Lighting is too dark. Move to a brighter area.';
+    }
+    if (glareRatio > 0.22 || avgLuma > 228.0) {
+      return 'Screen glare or backlighting detected. Avoid reflections and hold steady.';
+    }
+    return null;
   }
 
   Future<void> _initLivenessChallengeAndCamera() async {
@@ -317,12 +356,12 @@ class _RegistrationFaceVerificationScreenState
                 ),
                 const SizedBox(height: 12),
                 Text(
-                  'Your screen will flash RED, GREEN, and BLUE light while you look straight and then turn your head to your $_direction.',
+                  '1. Hold still looking straight at the camera.\n2. The screen will flash red, green, and blue.\n3. After flashing stops, turn your head to your $_direction.',
                   textAlign: TextAlign.center,
                   style: const TextStyle(
                     fontSize: 13,
                     color: Colors.black87,
-                    height: 1.4,
+                    height: 1.45,
                   ),
                 ),
                 const SizedBox(height: 14),
@@ -343,7 +382,7 @@ class _RegistrationFaceVerificationScreenState
                       SizedBox(width: 10),
                       Expanded(
                         child: Text(
-                          'Keep your face centered, hold steady during flashes, and turn your head smoothly.',
+                          'Avoid screen glare and hold completely still until the flashes stop.',
                           style: TextStyle(
                             fontSize: 12,
                             fontWeight: FontWeight.w600,
@@ -388,36 +427,29 @@ class _RegistrationFaceVerificationScreenState
     }
   }
 
-  void _startContinuousFlashing() {
-    _flashTimer?.cancel();
-    _flashCycleIndex = 0;
+  void _resetSequenceWithNotice(String message) {
+    HapticFeedback.mediumImpact();
+    _capturedRgbFrames.clear();
+    _rawCenterFrame = null;
+    _rawTurnedFrame = null;
+    _steadyCenterCount = 0;
+    _centerYaw = 0.0;
+    _activeFlashStep = -1;
+    _inFlashGap = false;
+    _flashPhaseStartedAt = null;
+
+    if (!mounted || _disposed) return;
     setState(() {
-      _overlayFlashColor = _colorFromName(_flashColorNames[0]);
-    });
-
-    _flashTimer = Timer.periodic(const Duration(milliseconds: 240), (timer) {
-      if (!mounted || _disposed) {
-        timer.cancel();
-        return;
-      }
-      _flashCycleIndex = (_flashCycleIndex + 1) % _flashColorNames.length;
-      setState(() {
-        _overlayFlashColor = _colorFromName(_flashColorNames[_flashCycleIndex]);
-      });
+      _overlayFlashColor = Colors.transparent;
+      _step = RegistrationLivenessStep.lookCenter;
+      _holdProgress = 0.0;
+      _turnProgress = 0.0;
+      _notice = message;
+      _hint = 'Look straight at the camera and hold still...';
     });
   }
 
-  void _stopContinuousFlashing() {
-    _flashTimer?.cancel();
-    _flashTimer = null;
-    if (mounted && !_disposed) {
-      setState(() {
-        _overlayFlashColor = Colors.transparent;
-      });
-    }
-  }
-
-  Future<void> _startContinuousCapture() async {
+  Future<void> _startContinuousCapture({String? notice}) async {
     final controller = _camera;
     if (controller == null || !controller.value.isInitialized || _disposed) {
       return;
@@ -429,19 +461,19 @@ class _RegistrationFaceVerificationScreenState
     _steadyCenterCount = 0;
     _centerYaw = 0.0;
     _activeFlashStep = -1;
-    _flashShownAt = null;
+    _inFlashGap = false;
+    _flashPhaseStartedAt = null;
     _isSubmitting = false;
-    _flashTimer?.cancel();
-    _flashTimer = null;
 
     if (!mounted || _disposed) return;
 
     setState(() {
       _overlayFlashColor = Colors.transparent;
       _step = RegistrationLivenessStep.lookCenter;
-      _holdProgress = 0.08;
+      _holdProgress = 0.0;
       _turnProgress = 0.0;
-      _hint = 'Look straight at the camera...';
+      _notice = notice;
+      _hint = 'Look straight at the camera and hold still...';
       _error = null;
     });
 
@@ -481,74 +513,147 @@ class _RegistrationFaceVerificationScreenState
       if (_disposed || !mounted) return;
 
       if (faces.isEmpty) {
-        if (_hint != 'Position your face clearly inside the circle') {
-          setState(() => _hint = 'Position your face clearly inside the circle');
+        if (_step == RegistrationLivenessStep.flashing) {
+          _resetSequenceWithNotice('Face lost during flash. Hold still and try again.');
+          return;
         }
+        _steadyCenterCount = 0;
+        if (_holdProgress != 0.0 ||
+            _hint != 'Position your face clearly inside the circle') {
+          setState(() {
+            _holdProgress = 0.0;
+            _hint = 'Position your face clearly inside the circle';
+          });
+        }
+        return;
+      }
+
+      if (faces.length > 1) {
+        if (_step == RegistrationLivenessStep.flashing) {
+          _resetSequenceWithNotice('Multiple faces detected. Ensure only you are in frame.');
+          return;
+        }
+        _steadyCenterCount = 0;
+        setState(() {
+          _holdProgress = 0.0;
+          _hint = 'Multiple faces detected. Ensure only you are in frame.';
+        });
         return;
       }
 
       final face = faces.first;
       final double yaw = face.headEulerAngleY ?? 0.0;
 
+      // STEP 1: Hold position looking straight before flashing starts
       if (_step == RegistrationLivenessStep.lookCenter) {
-        if (yaw.abs() > 15.0) {
-          const msg = 'Look straight at the camera while screen flashes...';
-          if (_hint != msg) {
-            setState(() => _hint = msg);
-          }
-          return;
-        }
-
-        if (_activeFlashStep == -1) {
-          _steadyCenterCount++;
-          if (_steadyCenterCount < 2) {
-            setState(() => _holdProgress = 0.15);
-            return;
-          }
-
-          _rawCenterFrame = _copyRawFrame(image);
-          _centerYaw = yaw;
-
-          _activeFlashStep = 0;
-          _flashShownAt = DateTime.now();
+        final glareOrLightIssue = _inspectFrameGlareAndLighting(image);
+        if (glareOrLightIssue != null) {
+          _steadyCenterCount = 0;
           setState(() {
-            _overlayFlashColor = _colorFromName(_flashColorNames[0]);
-            _holdProgress = 0.25;
-            _hint = 'Hold still. Screen is verifying light reflections...';
+            _holdProgress = 0.0;
+            _hint = glareOrLightIssue;
           });
           return;
         }
 
-        final shownAt = _flashShownAt;
-        if (shownAt == null ||
-            DateTime.now().difference(shownAt).inMilliseconds < _colorHoldMs) {
+        if (yaw.abs() > 14.0) {
+          _steadyCenterCount = 0;
+          setState(() {
+            _holdProgress = 0.0;
+            _hint = 'Look straight at the camera and hold still...';
+          });
           return;
         }
 
+        _steadyCenterCount++;
+        final double progress =
+            (_steadyCenterCount / _requiredSteadyFrames).clamp(0.0, 1.0);
+
+        if (_steadyCenterCount < _requiredSteadyFrames) {
+          setState(() {
+            _notice = null;
+            _holdProgress = progress;
+            _hint = 'Hold still...';
+          });
+          return;
+        }
+
+        // Baseline center frame locked — start the 3-color flash sequence
+        _rawCenterFrame = _copyRawFrame(image);
+        _centerYaw = yaw;
+        _activeFlashStep = 0;
+        _inFlashGap = true;
+        _flashPhaseStartedAt = DateTime.now();
+
+        setState(() {
+          _notice = null;
+          _holdProgress = 1.0;
+          _step = RegistrationLivenessStep.flashing;
+          _overlayFlashColor = const Color(0xFF000000);
+          _hint = 'Hold Still & Keep Looking Forward';
+        });
+        return;
+      }
+
+      // STEP 2: Flash Red -> Green -> Blue while checking movement & screen glare
+      if (_step == RegistrationLivenessStep.flashing) {
+        if ((yaw - _centerYaw).abs() > _maxFlashMovementYaw) {
+          _resetSequenceWithNotice(
+            'Hold still while the screen flashes. Let’s try again.',
+          );
+          return;
+        }
+
+        final glareIssue = _inspectFrameGlareAndLighting(image);
+        if (glareIssue != null && glareIssue.contains('glare')) {
+          _resetSequenceWithNotice(
+            'Glare or screen reflection detected. Adjust angle and hold still.',
+          );
+          return;
+        }
+
+        final startedAt = _flashPhaseStartedAt;
+        if (startedAt == null) return;
+        final elapsed = DateTime.now().difference(startedAt).inMilliseconds;
+
+        if (_inFlashGap) {
+          if (elapsed < _flashGapMs) return;
+          _inFlashGap = false;
+          _flashPhaseStartedAt = DateTime.now();
+          setState(() {
+            _overlayFlashColor =
+                _colorFromName(_flashColorNames[_activeFlashStep]);
+          });
+          return;
+        }
+
+        if (elapsed < _colorHoldMs) return;
+
+        // Capture frame at peak flash illumination
         _capturedRgbFrames[_activeFlashStep] = _copyRawFrame(image);
         final int nextStep = _activeFlashStep + 1;
 
         if (nextStep < _flashColorNames.length) {
           _activeFlashStep = nextStep;
-          _flashShownAt = DateTime.now();
-          final double progress =
-              0.25 + (0.75 * (nextStep / _flashColorNames.length));
+          _inFlashGap = true;
+          _flashPhaseStartedAt = DateTime.now();
           setState(() {
-            _overlayFlashColor = _colorFromName(_flashColorNames[nextStep]);
-            _holdProgress = progress.clamp(0.0, 1.0);
+            _overlayFlashColor = const Color(0xFF000000);
           });
         } else {
-          _activeFlashStep = nextStep;
-          _startContinuousFlashing();
+          // 3 colors finished -> STOP FLASHING and prompt user to turn head
           setState(() {
-            _holdProgress = 1.0;
+            _overlayFlashColor = Colors.transparent;
             _step = RegistrationLivenessStep.turn;
             _turnProgress = 0.25;
-            _hint =
-                'Turn your head to your ${_direction.toUpperCase()} while screen flashes...';
+            _hint = 'Slowly turn your head to your $_direction';
           });
         }
-      } else if (_step == RegistrationLivenessStep.turn) {
+        return;
+      }
+
+      // STEP 3: Flashing is stopped; wait until user turns to the target direction
+      if (_step == RegistrationLivenessStep.turn) {
         final double deltaYaw = yaw - _centerYaw;
         final bool turnedLeft = deltaYaw >= _requiredTurnAngle;
         final bool turnedRight = deltaYaw <= -_requiredTurnAngle;
@@ -560,18 +665,17 @@ class _RegistrationFaceVerificationScreenState
         if (!reachedTargetDirection) {
           if (_direction == 'left' && turnedRight) {
             const wrongMsg =
-                'Wrong direction — turn your head to your LEFT...';
+                'Wrong direction — turn your head to your LEFT, not the other way.';
             if (_hint != wrongMsg) setState(() => _hint = wrongMsg);
           } else if (_direction == 'right' && turnedLeft) {
             const wrongMsg =
-                'Wrong direction — turn your head to your RIGHT...';
+                'Wrong direction — turn your head to your RIGHT, not the other way.';
             if (_hint != wrongMsg) setState(() => _hint = wrongMsg);
           }
           return;
         }
 
         _rawTurnedFrame = _copyRawFrame(image);
-        _stopContinuousFlashing();
         await _stopStream();
 
         if (!mounted || _disposed) return;
@@ -731,7 +835,6 @@ class _RegistrationFaceVerificationScreenState
 
   Future<void> _retryVerification() async {
     if (_isSubmitting) return;
-    _stopContinuousFlashing();
     await _stopStream();
 
     final res = await RegistrationService.instance.requestLivenessChallenge();
@@ -842,7 +945,6 @@ class _RegistrationFaceVerificationScreenState
 
   @override
   void dispose() {
-    _flashTimer?.cancel();
     _pulseController.dispose();
     _disposed = true;
     _stopStream();
@@ -853,40 +955,69 @@ class _RegistrationFaceVerificationScreenState
 
   @override
   Widget build(BuildContext context) {
-    final bool isFlashing = _overlayFlashColor != Colors.transparent;
+    final bool isFlashing = _step == RegistrationLivenessStep.flashing;
 
     return Scaffold(
       backgroundColor: isFlashing ? _overlayFlashColor : AppColors.background,
-      appBar: AppBar(
-        backgroundColor: isFlashing ? _overlayFlashColor : AppColors.navy,
-        foregroundColor: Colors.white,
-        elevation: 0,
-        title: const Text(
-          'Register Face Biometrics',
-          style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-        ),
-      ),
+      appBar: isFlashing
+          ? null
+          : AppBar(
+              backgroundColor: AppColors.navy,
+              foregroundColor: Colors.white,
+              elevation: 0,
+              title: const Text(
+                'Register Face Biometrics',
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+              ),
+            ),
       body: SafeArea(
         child: Column(
           children: [
             const SizedBox(height: 24),
-            Text(
-              'Face Registration',
-              style: TextStyle(
-                fontSize: 20,
-                fontWeight: FontWeight.bold,
-                color: isFlashing ? Colors.white : AppColors.navy,
+            if (!isFlashing) ...[
+              const Text(
+                'Face Registration',
+                style: TextStyle(
+                  fontSize: 20,
+                  fontWeight: FontWeight.bold,
+                  color: AppColors.navy,
+                ),
               ),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              _hint ?? 'Position your face inside the circle',
-              style: TextStyle(
-                fontSize: 13,
-                color: isFlashing ? Colors.white : Colors.grey,
-                fontWeight: isFlashing ? FontWeight.w600 : FontWeight.normal,
+              const SizedBox(height: 6),
+              Text(
+                _hint ?? 'Position your face inside the circle',
+                style: const TextStyle(
+                  fontSize: 13,
+                  color: Colors.grey,
+                ),
               ),
-            ),
+              if (_notice != null) ...[
+                const SizedBox(height: 10),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 24),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFFFFBEB),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: const Color(0xFFFDE68A)),
+                    ),
+                    child: Text(
+                      _notice!,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: Color(0xFF92400E),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ],
             const Spacer(),
             Center(
               child: Stack(
@@ -905,7 +1036,7 @@ class _RegistrationFaceVerificationScreenState
                                 .withValues(
                               alpha: 0.4 + (_pulseController.value * 0.45),
                             ),
-                            width: isFlashing ? 6.0 : 3.5,
+                            width: isFlashing ? 4.0 : 3.5,
                           ),
                         ),
                       );
@@ -918,8 +1049,10 @@ class _RegistrationFaceVerificationScreenState
                       shape: BoxShape.circle,
                       color: Colors.black,
                       border: Border.all(
-                        color: isFlashing ? _overlayFlashColor : AppColors.gold,
-                        width: isFlashing ? 8 : 4,
+                        color: isFlashing
+                            ? Colors.white.withValues(alpha: 0.85)
+                            : AppColors.gold,
+                        width: 4,
                       ),
                     ),
                     child: ClipOval(
@@ -958,24 +1091,43 @@ class _RegistrationFaceVerificationScreenState
               ),
             ),
             const SizedBox(height: 18),
-            _buildInstructionBadge(),
-            const Spacer(),
-            if (_error != null)
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 8),
-                child: Text(
-                  _error!,
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(
-                    color: Colors.redAccent,
+            if (isFlashing)
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.72),
+                  borderRadius: BorderRadius.circular(24),
+                ),
+                child: const Text(
+                  'Hold Still & Keep Looking Forward',
+                  style: TextStyle(
+                    color: Colors.white,
                     fontWeight: FontWeight.bold,
                     fontSize: 13,
                   ),
                 ),
-              ),
-            _buildProgressBar(),
-            const SizedBox(height: 20),
-            if (!isFlashing)
+              )
+            else
+              _buildInstructionBadge(),
+            const Spacer(),
+            if (!isFlashing) ...[
+              if (_error != null)
+                Padding(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 24, vertical: 8),
+                  child: Text(
+                    _error!,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      color: Colors.redAccent,
+                      fontWeight: FontWeight.bold,
+                      fontSize: 13,
+                    ),
+                  ),
+                ),
+              _buildProgressBar(),
+              const SizedBox(height: 20),
               ElevatedButton(
                 onPressed: _isSubmitting ? null : _retryVerification,
                 style: ElevatedButton.styleFrom(
@@ -992,6 +1144,7 @@ class _RegistrationFaceVerificationScreenState
                   style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
                 ),
               ),
+            ],
             const SizedBox(height: 30),
           ],
         ),
@@ -1027,8 +1180,12 @@ class _RegistrationFaceVerificationScreenState
         text = 'Look straight at the camera';
         icon = Icons.remove_red_eye_outlined;
         break;
+      case RegistrationLivenessStep.flashing:
+        text = 'Hold Still & Keep Looking Forward';
+        icon = Icons.light_mode_outlined;
+        break;
       case RegistrationLivenessStep.turn:
-        text = 'Turn your head clearly to your $_direction';
+        text = 'Slowly turn your head to your $_direction';
         icon = _direction == 'left' ? Icons.arrow_back : Icons.arrow_forward;
         break;
       case RegistrationLivenessStep.verifying:

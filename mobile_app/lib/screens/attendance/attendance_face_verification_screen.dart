@@ -18,7 +18,7 @@ import '../../models/event_item.dart';
 import '../../services/attendance_service.dart';
 import '../../services/secure_time_service.dart';
 
-enum _LivenessStep { lookCenter, turn, verifying, passed, failed }
+enum _LivenessStep { lookCenter, flashing, turn, verifying, passed, failed }
 
 enum AttendanceSessionType { timeIn, timeOut }
 
@@ -177,11 +177,12 @@ class _AttendanceFaceVerificationScreenState
   static const Color brandGold = Color(0xFFFFC800);
   static const Color muted = Color(0xFF94A3B8);
 
-  // Minimum head yaw angle (in degrees) required to confirm a left/right turn
   static const double _requiredTurnAngle = 14.0;
-  static const Duration _flashCycleInterval = Duration(milliseconds: 280);
+  static const double _maxFlashMovementYaw = 12.0;
+  static const int _requiredSteadyFrames = 6;
+  static const int _flashGapMs = 150;
+  static const int _colorHoldMs = 360;
 
-  // Maximum time to wait for online verification before queuing offline
   static const Duration _serverVerifyTimeout = Duration(seconds: 8);
 
   final Random _random = Random();
@@ -190,7 +191,6 @@ class _AttendanceFaceVerificationScreenState
   Position? _position;
   DateTime? _positionFetchedAt;
 
-  // On-device ML Kit face detector (100% offline capable)
   final FaceDetector _faceDetector = FaceDetector(
     options: FaceDetectorOptions(
       enableClassification: false,
@@ -228,16 +228,16 @@ class _AttendanceFaceVerificationScreenState
     const Color(0xFF00FF00),
     const Color(0xFF0000FF),
   ];
-  final List<String> _flashColorNames = ['red', 'green', 'blue'];
+  List<String> _flashColorNames = ['red', 'green', 'blue'];
 
   _LivenessStep _step = _LivenessStep.lookCenter;
 
-  // Stream & looping flash state
-  Timer? _flashLoopTimer;
+  // Stream & sequential 3-color flash state
   double _centerYaw = 0.0;
   int _steadyCenterFrames = 0;
   int _activeFlashIndex = -1;
-  int _flashTicks = 0;
+  bool _inFlashGap = false;
+  DateTime? _flashPhaseStartedAt;
   final Map<int, _RawStreamFrame> _rawFlashFrames = {};
   _RawStreamFrame? _rawCenterFrame;
   _RawStreamFrame? _rawTurnedFrame;
@@ -281,6 +281,54 @@ class _AttendanceFaceVerificationScreenState
     return _random.nextBool() ? 'left' : 'right';
   }
 
+  Color _colorFromName(String name) {
+    switch (name.trim().toLowerCase()) {
+      case 'red':
+        return const Color(0xFFFF0000);
+      case 'green':
+        return const Color(0xFF00FF00);
+      case 'blue':
+        return const Color(0xFF0000FF);
+      default:
+        return const Color(0xFFFF0000);
+    }
+  }
+
+  /// Detects low lighting and specular screen glare (typical of pre-recorded video replay)
+  String? _inspectFrameGlareAndLighting(CameraImage image) {
+    final plane = image.planes.first.bytes;
+    if (plane.isEmpty) return null;
+
+    final bool isBgra = image.format.group == ImageFormatGroup.bgra8888;
+    final int step = isBgra ? 64 : 16;
+
+    int samples = 0;
+    int sumLuma = 0;
+    int blownOutPixels = 0;
+
+    for (int i = 0; i + 2 < plane.length; i += step) {
+      final int luma = isBgra
+          ? ((plane[i + 2] * 77 + plane[i + 1] * 150 + plane[i] * 29) >> 8)
+          : plane[i];
+      sumLuma += luma;
+      if (luma >= 248) blownOutPixels++;
+      samples++;
+    }
+
+    if (samples == 0) return null;
+
+    final double avgLuma = sumLuma / samples;
+    final double glareRatio = blownOutPixels / samples;
+
+    if (avgLuma < 38.0) {
+      return 'Lighting is too dark. Move to a brighter area.';
+    }
+    if (glareRatio > 0.22 || avgLuma > 228.0) {
+      return 'Screen glare or backlighting detected. Avoid reflections and hold steady.';
+    }
+    return null;
+  }
+
   String _formatCheckpointLabel(String key) {
     switch (key) {
       case 'morning_time_in':
@@ -301,53 +349,6 @@ class _AttendanceFaceVerificationScreenState
             .where((p) => p.isNotEmpty)
             .map((p) => '${p[0].toUpperCase()}${p.substring(1)}')
             .join(' ');
-    }
-  }
-
-  // --------------------------------------------------------------------------
-  // CONTINUOUS LOOPING RGB FLASH CONTROLLER
-  // --------------------------------------------------------------------------
-
-  void _startFlashLoop() {
-    _stopFlashLoop(clearColor: false);
-    _activeFlashIndex = 0;
-    _flashTicks = 1;
-
-    if (mounted && !_disposed) {
-      setState(() {
-        _overlayFlashColor = _flashColorSequence[0];
-      });
-    }
-
-    _flashLoopTimer = Timer.periodic(_flashCycleInterval, (timer) {
-      if (_disposed || !mounted || _isSubmitting) {
-        timer.cancel();
-        return;
-      }
-
-      if (_step != _LivenessStep.lookCenter && _step != _LivenessStep.turn) {
-        _stopFlashLoop();
-        return;
-      }
-
-      _activeFlashIndex = (_activeFlashIndex + 1) % _flashColorSequence.length;
-      _flashTicks++;
-
-      setState(() {
-        _overlayFlashColor = _flashColorSequence[_activeFlashIndex];
-      });
-    });
-  }
-
-  void _stopFlashLoop({bool clearColor = true}) {
-    _flashLoopTimer?.cancel();
-    _flashLoopTimer = null;
-    _activeFlashIndex = -1;
-
-    if (clearColor && mounted && !_disposed) {
-      setState(() {
-        _overlayFlashColor = Colors.transparent;
-      });
     }
   }
 
@@ -910,6 +911,9 @@ class _AttendanceFaceVerificationScreenState
         _direction = challengeResult.challenge!.direction;
         _challengeNonce = challengeResult.challenge!.nonce;
         _challengeSessionId = challengeResult.challenge!.sessionId;
+        if (challengeResult.challenge!.flashColors.isNotEmpty) {
+          _flashColorNames = challengeResult.challenge!.flashColors;
+        }
       } else {
         _direction = _pickRandomDirection();
         _challengeNonce = 'offline-nonce';
@@ -937,7 +941,6 @@ class _AttendanceFaceVerificationScreenState
 
   Future<void> _verifyLocationAndCapture() async {
     if (!mounted || _disposed || _isSubmitting) return;
-    _stopFlashLoop();
     await _stopStream();
 
     setState(() {
@@ -1015,12 +1018,12 @@ class _AttendanceFaceVerificationScreenState
                 ),
                 const SizedBox(height: 12),
                 Text(
-                  'Look straight at the camera while your screen loops RED, GREEN, and BLUE light, then turn your head to the requested direction when prompted.',
+                  '1. Hold still looking straight at the camera.\n2. The screen will flash red, green, and blue.\n3. After flashing stops, turn your head to the requested direction.',
                   textAlign: TextAlign.center,
                   style: TextStyle(
                     fontSize: 13,
                     color: isDark ? const Color(0xFFCBD5E1) : Colors.black87,
-                    height: 1.4,
+                    height: 1.45,
                   ),
                 ),
                 const SizedBox(height: 14),
@@ -1043,7 +1046,7 @@ class _AttendanceFaceVerificationScreenState
                       SizedBox(width: 10),
                       Expanded(
                         child: Text(
-                          'Keep phone steady at eye level. The screen will flash continuously until you complete the head turn.',
+                          'Avoid screen glare and hold completely still until the flashes stop.',
                           style: TextStyle(
                             fontSize: 12,
                             fontWeight: FontWeight.w600,
@@ -1166,20 +1169,41 @@ class _AttendanceFaceVerificationScreenState
     }
   }
 
-  Future<void> _startLiveStreamVerification() async {
-    final controller = _camera;
-    if (controller == null || !controller.value.isInitialized || _disposed) {
-      return;
-    }
-
-    _stopFlashLoop();
+  void _resetSequenceWithHint(String message) {
+    HapticFeedback.mediumImpact();
     _rawFlashFrames.clear();
     _flashColors.clear();
     _rawCenterFrame = null;
     _rawTurnedFrame = null;
     _steadyCenterFrames = 0;
     _centerYaw = 0.0;
-    _flashTicks = 0;
+    _activeFlashIndex = -1;
+    _inFlashGap = false;
+    _flashPhaseStartedAt = null;
+
+    if (!mounted || _disposed) return;
+    setState(() {
+      _overlayFlashColor = Colors.transparent;
+      _step = _LivenessStep.lookCenter;
+      _hint = message;
+    });
+  }
+
+  Future<void> _startLiveStreamVerification({String? initialHint}) async {
+    final controller = _camera;
+    if (controller == null || !controller.value.isInitialized || _disposed) {
+      return;
+    }
+
+    _rawFlashFrames.clear();
+    _flashColors.clear();
+    _rawCenterFrame = null;
+    _rawTurnedFrame = null;
+    _steadyCenterFrames = 0;
+    _centerYaw = 0.0;
+    _activeFlashIndex = -1;
+    _inFlashGap = false;
+    _flashPhaseStartedAt = null;
     _isSubmitting = false;
 
     if (!mounted || _disposed) return;
@@ -1187,7 +1211,7 @@ class _AttendanceFaceVerificationScreenState
     setState(() {
       _overlayFlashColor = Colors.transparent;
       _step = _LivenessStep.lookCenter;
-      _hint = 'Look straight at the camera...';
+      _hint = initialHint ?? 'Look straight at the camera and hold still...';
       _error = null;
     });
 
@@ -1227,6 +1251,11 @@ class _AttendanceFaceVerificationScreenState
       if (_disposed || !mounted) return;
 
       if (faces.isEmpty) {
+        if (_step == _LivenessStep.flashing) {
+          _resetSequenceWithHint('Face lost during flash. Hold still and try again.');
+          return;
+        }
+        _steadyCenterFrames = 0;
         const msg = 'Position your face clearly inside the circle...';
         if (_hint != msg) {
           setState(() => _hint = msg);
@@ -1235,6 +1264,11 @@ class _AttendanceFaceVerificationScreenState
       }
 
       if (faces.length > 1) {
+        if (_step == _LivenessStep.flashing) {
+          _resetSequenceWithHint('Multiple faces detected. Ensure only you are in frame.');
+          return;
+        }
+        _steadyCenterFrames = 0;
         const msg = 'Multiple faces detected. Keep only your face in frame.';
         if (_hint != msg) {
           setState(() => _hint = msg);
@@ -1245,50 +1279,104 @@ class _AttendanceFaceVerificationScreenState
       final face = faces.first;
       final double yaw = face.headEulerAngleY ?? 0.0;
 
-      // Capture latest flash frame for whichever color is currently active in the loop
-      if (_activeFlashIndex >= 0 &&
-          _activeFlashIndex < _flashColorSequence.length) {
-        _rawFlashFrames[_activeFlashIndex] = _copyRawFrame(image, isFlash: true);
-      }
-
-      // STEP 1: Center pose + start continuous RGB flash loop
+      // STEP 1: Hold position looking straight before flashing starts
       if (_step == _LivenessStep.lookCenter) {
-        if (yaw.abs() > 16.0) {
-          const msg = 'Look straight at the camera first...';
+        final glareOrLightIssue = _inspectFrameGlareAndLighting(image);
+        if (glareOrLightIssue != null) {
+          _steadyCenterFrames = 0;
+          if (_hint != glareOrLightIssue) {
+            setState(() => _hint = glareOrLightIssue);
+          }
+          return;
+        }
+
+        if (yaw.abs() > 14.0) {
+          _steadyCenterFrames = 0;
+          const msg = 'Look straight at the camera and hold still...';
           if (_hint != msg) {
             setState(() => _hint = msg);
           }
           return;
         }
 
-        if (_flashLoopTimer == null) {
-          _steadyCenterFrames++;
-          if (_steadyCenterFrames < 2) return;
+        _steadyCenterFrames++;
+        if (_steadyCenterFrames < _requiredSteadyFrames) {
+          const holdMsg = 'Hold still...';
+          if (_hint != holdMsg) setState(() => _hint = holdMsg);
+          return;
+        }
 
-          _rawCenterFrame = _copyRawFrame(image, isFlash: false);
-          _centerYaw = yaw;
-          _startFlashLoop();
+        // Center frame locked — start 3-color flash sequence
+        _rawCenterFrame = _copyRawFrame(image, isFlash: false);
+        _centerYaw = yaw;
+        _activeFlashIndex = 0;
+        _inFlashGap = true;
+        _flashPhaseStartedAt = DateTime.now();
 
+        setState(() {
+          _step = _LivenessStep.flashing;
+          _overlayFlashColor = const Color(0xFF000000);
+          _hint = 'Hold Still & Keep Looking Forward';
+        });
+        return;
+      }
+
+      // STEP 2: Flash Red -> Green -> Blue while checking movement & screen glare
+      if (_step == _LivenessStep.flashing) {
+        if ((yaw - _centerYaw).abs() > _maxFlashMovementYaw) {
+          _resetSequenceWithHint(
+            'Hold still while the screen flashes. Let’s try again.',
+          );
+          return;
+        }
+
+        final glareIssue = _inspectFrameGlareAndLighting(image);
+        if (glareIssue != null && glareIssue.contains('glare')) {
+          _resetSequenceWithHint(
+            'Glare or screen reflection detected. Adjust angle and hold still.',
+          );
+          return;
+        }
+
+        final startedAt = _flashPhaseStartedAt;
+        if (startedAt == null) return;
+        final elapsed = DateTime.now().difference(startedAt).inMilliseconds;
+
+        if (_inFlashGap) {
+          if (elapsed < _flashGapMs) return;
+          _inFlashGap = false;
+          _flashPhaseStartedAt = DateTime.now();
           setState(() {
-            _hint = 'Hold still while light flashes...';
+            _overlayFlashColor =
+                _colorFromName(_flashColorNames[_activeFlashIndex]);
           });
           return;
         }
 
-        // Wait until at least 1 full R-G-B cycle (3 ticks) has flashed, then prompt to turn
-        // while keeping the RGB flash loop running continuously!
-        if (_flashTicks >= _flashColorSequence.length &&
-            _rawFlashFrames.length >= _flashColorSequence.length) {
+        if (elapsed < _colorHoldMs) return;
+
+        _rawFlashFrames[_activeFlashIndex] = _copyRawFrame(image, isFlash: true);
+        final int nextIdx = _activeFlashIndex + 1;
+
+        if (nextIdx < _flashColorNames.length) {
+          _activeFlashIndex = nextIdx;
+          _inFlashGap = true;
+          _flashPhaseStartedAt = DateTime.now();
           setState(() {
+            _overlayFlashColor = const Color(0xFF000000);
+          });
+        } else {
+          // 3 colors finished -> STOP FLASHING and prompt user to turn head
+          setState(() {
+            _overlayFlashColor = Colors.transparent;
             _step = _LivenessStep.turn;
-            _hint =
-                'Now turn your head clearly to your ${_direction.toUpperCase()}...';
+            _hint = 'Slowly turn your head to your ${_direction.toUpperCase()}';
           });
         }
         return;
       }
 
-      // STEP 2: Keep RGB flash looping until user completes the turn (or fails wrong way)
+      // STEP 3: Flashing is stopped; wait until user turns to the target direction
       if (_step == _LivenessStep.turn) {
         final double deltaYaw = yaw - _centerYaw;
         final bool turnedLeft = deltaYaw > _requiredTurnAngle;
@@ -1296,11 +1384,11 @@ class _AttendanceFaceVerificationScreenState
 
         if (_direction == 'left') {
           if (turnedRight) {
-            _stopFlashLoop();
             await _stopStream();
             if (!mounted || _disposed) return;
             setState(() {
               _step = _LivenessStep.failed;
+              _overlayFlashColor = Colors.transparent;
             });
             await _showInstantPosePopup(
               title: 'Wrong Direction',
@@ -1314,11 +1402,11 @@ class _AttendanceFaceVerificationScreenState
           }
         } else {
           if (turnedLeft) {
-            _stopFlashLoop();
             await _stopStream();
             if (!mounted || _disposed) return;
             setState(() {
               _step = _LivenessStep.failed;
+              _overlayFlashColor = Colors.transparent;
             });
             await _showInstantPosePopup(
               title: 'Wrong Direction',
@@ -1332,13 +1420,13 @@ class _AttendanceFaceVerificationScreenState
           }
         }
 
-        // Turn completed! Stop looping flash and camera stream, then submit immediately
+        // Turn completed! Stop camera stream and submit
         _rawTurnedFrame = _copyRawFrame(image, isFlash: false);
-        _stopFlashLoop();
         await _stopStream();
 
         if (!mounted || _disposed) return;
         setState(() {
+          _overlayFlashColor = Colors.transparent;
           _step = _LivenessStep.verifying;
           _hint = 'Turn confirmed! Submitting attendance...';
         });
@@ -1412,7 +1500,6 @@ class _AttendanceFaceVerificationScreenState
     _isSubmitting = true;
 
     try {
-      // Reuse already-verified position if recent (< 30s), otherwise do a quick 1.5s lookup
       Position? freshPos = _position;
       final bool isStale = freshPos == null ||
           _positionFetchedAt == null ||
@@ -1452,7 +1539,6 @@ class _AttendanceFaceVerificationScreenState
         }
       }
 
-      // Single fast isolate encode pass (already downsampled & JPEG-compressed)
       final encoded = await Future.wait<Uint8List>([
         compute(_encodeRawStreamToJpeg, _rawCenterFrame!),
         compute(_encodeRawStreamToJpeg, _rawTurnedFrame!),
@@ -1721,8 +1807,8 @@ class _AttendanceFaceVerificationScreenState
 
   void _fail(String message) {
     if (!mounted || _disposed) return;
-    _stopFlashLoop();
     setState(() {
+      _overlayFlashColor = Colors.transparent;
       _step = _LivenessStep.failed;
       _error = message;
     });
@@ -1730,7 +1816,6 @@ class _AttendanceFaceVerificationScreenState
 
   @override
   void dispose() {
-    _flashLoopTimer?.cancel();
     _pulseController.dispose();
     _disposed = true;
     _stopStream();
@@ -1742,207 +1827,242 @@ class _AttendanceFaceVerificationScreenState
   @override
   Widget build(BuildContext context) {
     final isDark = themeController.isDarkMode;
-    final bool isFlashing = _overlayFlashColor != Colors.transparent;
+    final bool isFlashing = _step == _LivenessStep.flashing;
 
     return Scaffold(
       backgroundColor: isFlashing
           ? _overlayFlashColor
           : Theme.of(context).scaffoldBackgroundColor,
-      appBar: AppBar(
-        backgroundColor: isFlashing
-            ? _overlayFlashColor
-            : (isDark ? const Color(0xFF1E293B) : brandNavy),
-        foregroundColor: Colors.white,
-        elevation: 0,
-        title: Text(
-          widget.event.name,
-          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
-        ),
-      ),
+      appBar: isFlashing
+          ? null
+          : AppBar(
+              backgroundColor: isDark ? const Color(0xFF1E293B) : brandNavy,
+              foregroundColor: Colors.white,
+              elevation: 0,
+              title: Text(
+                widget.event.name,
+                style:
+                    const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+              ),
+            ),
       body: SafeArea(
         child: Stack(
           alignment: Alignment.center,
           children: [
-            Positioned(
-              top: 12,
-              left: 16,
-              right: 16,
+            if (!isFlashing)
+              Positioned(
+                top: 12,
+                left: 16,
+                right: 16,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    _buildSessionBadge(isDark),
+                    const SizedBox(height: 6),
+                    Text(
+                      widget.event.venue,
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w500,
+                        color: muted,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    _buildInstructionBadge(),
+                    if (_error != null && _step == _LivenessStep.failed) ...[
+                      const SizedBox(height: 10),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 10,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFFEF2F2),
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: const Color(0xFFFECACA)),
+                        ),
+                        child: Row(
+                          children: [
+                            const Icon(
+                              Icons.error_outline_rounded,
+                              color: Color(0xFFDC2626),
+                              size: 18,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                _error!,
+                                style: const TextStyle(
+                                  color: Color(0xFF991B1B),
+                                  fontWeight: FontWeight.w700,
+                                  fontSize: 12,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ] else if (_hint != null &&
+                        _step != _LivenessStep.failed) ...[
+                      const SizedBox(height: 10),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 8,
+                        ),
+                        decoration: BoxDecoration(
+                          color: isDark
+                              ? const Color(0xFF3B2D08)
+                              : const Color(0xFFFFFBEB),
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: const Color(0xFFFDE68A)),
+                        ),
+                        child: Row(
+                          children: [
+                            const Icon(
+                              Icons.info_outline_rounded,
+                              color: Color(0xFFD97706),
+                              size: 18,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                _hint!,
+                                style: TextStyle(
+                                  color: isDark
+                                      ? brandGold
+                                      : const Color(0xFF92400E),
+                                  fontWeight: FontWeight.w800,
+                                  fontSize: 12,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            Center(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  _buildSessionBadge(isDark),
-                  const SizedBox(height: 6),
-                  Text(
-                    widget.event.venue,
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w500,
-                      color: isFlashing ? Colors.white : muted,
-                    ),
+                  Stack(
+                    alignment: Alignment.center,
+                    children: [
+                      AnimatedBuilder(
+                        animation: _pulseController,
+                        builder: (context, child) {
+                          return Container(
+                            width: 270,
+                            height: 270,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              border: Border.all(
+                                color: (isFlashing ? Colors.white : brandGold)
+                                    .withValues(
+                                  alpha: 0.3 + (_pulseController.value * 0.4),
+                                ),
+                                width: isFlashing ? 4.0 : 3.5,
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                      Container(
+                        width: 250,
+                        height: 250,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: Colors.black,
+                          border: Border.all(
+                            color: isFlashing
+                                ? Colors.white.withValues(alpha: 0.85)
+                                : brandGold,
+                            width: 4,
+                          ),
+                        ),
+                        child: ClipOval(
+                          child: _cameraReady &&
+                                  _camera != null &&
+                                  _camera!.value.isInitialized
+                              ? LayoutBuilder(
+                                  builder: (context, constraints) {
+                                    final previewRatio =
+                                        _camera!.value.aspectRatio;
+                                    return SizedBox(
+                                      width: constraints.maxWidth,
+                                      height: constraints.maxHeight,
+                                      child: ClipRect(
+                                        child: OverflowBox(
+                                          alignment: Alignment.center,
+                                          child: FittedBox(
+                                            fit: BoxFit.cover,
+                                            child: SizedBox(
+                                              width: constraints.maxWidth,
+                                              height: constraints.maxWidth *
+                                                  previewRatio,
+                                              child: CameraPreview(_camera!),
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    );
+                                  },
+                                )
+                              : const Center(
+                                  child: CircularProgressIndicator(
+                                    color: brandGold,
+                                  ),
+                                ),
+                        ),
+                      ),
+                      if (_step == _LivenessStep.turn)
+                        Positioned(
+                          left: _direction == 'left' ? 14 : null,
+                          right: _direction == 'right' ? 14 : null,
+                          child: Container(
+                            padding: const EdgeInsets.all(10),
+                            decoration: BoxDecoration(
+                              color:
+                                  (isDark ? const Color(0xFF1E293B) : brandNavy)
+                                      .withValues(alpha: 0.85),
+                              shape: BoxShape.circle,
+                              border: Border.all(color: brandGold, width: 2),
+                            ),
+                            child: Icon(
+                              _direction == 'left'
+                                  ? Icons.arrow_back
+                                  : Icons.arrow_forward,
+                              color: Colors.white,
+                              size: 26,
+                            ),
+                          ),
+                        ),
+                    ],
                   ),
-                  const SizedBox(height: 10),
-                  _buildInstructionBadge(),
-                  if (_error != null && _step == _LivenessStep.failed) ...[
-                    const SizedBox(height: 10),
+                  if (isFlashing) ...[
+                    const SizedBox(height: 18),
                     Container(
                       padding: const EdgeInsets.symmetric(
-                        horizontal: 14,
+                        horizontal: 18,
                         vertical: 10,
                       ),
                       decoration: BoxDecoration(
-                        color: const Color(0xFFFEF2F2),
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: const Color(0xFFFECACA)),
+                        color: Colors.black.withValues(alpha: 0.72),
+                        borderRadius: BorderRadius.circular(24),
                       ),
-                      child: Row(
-                        children: [
-                          const Icon(
-                            Icons.error_outline_rounded,
-                            color: Color(0xFFDC2626),
-                            size: 18,
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              _error!,
-                              style: const TextStyle(
-                                color: Color(0xFF991B1B),
-                                fontWeight: FontWeight.w700,
-                                fontSize: 12,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ] else if (_hint != null && _step != _LivenessStep.failed) ...[
-                    const SizedBox(height: 10),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 14,
-                        vertical: 8,
-                      ),
-                      decoration: BoxDecoration(
-                        color: isDark
-                            ? const Color(0xFF3B2D08)
-                            : const Color(0xFFFFFBEB),
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: const Color(0xFFFDE68A)),
-                      ),
-                      child: Row(
-                        children: [
-                          const Icon(
-                            Icons.info_outline_rounded,
-                            color: Color(0xFFD97706),
-                            size: 18,
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              _hint!,
-                              style: TextStyle(
-                                color: isDark
-                                    ? brandGold
-                                    : const Color(0xFF92400E),
-                                fontWeight: FontWeight.w800,
-                                fontSize: 12,
-                              ),
-                            ),
-                          ),
-                        ],
+                      child: const Text(
+                        'Hold Still & Keep Looking Forward',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontWeight: FontWeight.bold,
+                          fontSize: 13,
+                        ),
                       ),
                     ),
                   ],
-                ],
-              ),
-            ),
-            Center(
-              child: Stack(
-                alignment: Alignment.center,
-                children: [
-                  AnimatedBuilder(
-                    animation: _pulseController,
-                    builder: (context, child) {
-                      return Container(
-                        width: 270,
-                        height: 270,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          border: Border.all(
-                            color: (isFlashing ? Colors.white : brandGold)
-                                .withValues(
-                              alpha: 0.3 + (_pulseController.value * 0.4),
-                            ),
-                            width: isFlashing ? 6.0 : 3.5,
-                          ),
-                        ),
-                      );
-                    },
-                  ),
-                  Container(
-                    width: 250,
-                    height: 250,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: Colors.black,
-                      border: Border.all(
-                        color: isFlashing ? _overlayFlashColor : brandGold,
-                        width: isFlashing ? 8 : 4,
-                      ),
-                    ),
-                    child: ClipOval(
-                      child: _cameraReady &&
-                              _camera != null &&
-                              _camera!.value.isInitialized
-                          ? LayoutBuilder(
-                              builder: (context, constraints) {
-                                final previewRatio = _camera!.value.aspectRatio;
-                                return SizedBox(
-                                  width: constraints.maxWidth,
-                                  height: constraints.maxHeight,
-                                  child: ClipRect(
-                                    child: OverflowBox(
-                                      alignment: Alignment.center,
-                                      child: FittedBox(
-                                        fit: BoxFit.cover,
-                                        child: SizedBox(
-                                          width: constraints.maxWidth,
-                                          height: constraints.maxWidth *
-                                              previewRatio,
-                                          child: CameraPreview(_camera!),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                );
-                              },
-                            )
-                          : const Center(
-                              child: CircularProgressIndicator(color: brandGold),
-                            ),
-                    ),
-                  ),
-                  if (_step == _LivenessStep.turn)
-                    Positioned(
-                      left: _direction == 'left' ? 14 : null,
-                      right: _direction == 'right' ? 14 : null,
-                      child: Container(
-                        padding: const EdgeInsets.all(10),
-                        decoration: BoxDecoration(
-                          color: (isDark ? const Color(0xFF1E293B) : brandNavy)
-                              .withValues(alpha: 0.85),
-                          shape: BoxShape.circle,
-                          border: Border.all(color: brandGold, width: 2),
-                        ),
-                        child: Icon(
-                          _direction == 'left'
-                              ? Icons.arrow_back
-                              : Icons.arrow_forward,
-                          color: Colors.white,
-                          size: 26,
-                        ),
-                      ),
-                    ),
                 ],
               ),
             ),
@@ -2045,6 +2165,10 @@ class _AttendanceFaceVerificationScreenState
       case _LivenessStep.lookCenter:
         text = 'Look straight at camera';
         icon = Icons.remove_red_eye_outlined;
+        break;
+      case _LivenessStep.flashing:
+        text = 'Hold Still & Keep Looking Forward';
+        icon = Icons.light_mode_outlined;
         break;
       case _LivenessStep.turn:
         text = 'Turn head towards ${_direction.toUpperCase()}';
