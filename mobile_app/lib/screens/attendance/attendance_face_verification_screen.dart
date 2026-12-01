@@ -223,11 +223,6 @@ class _AttendanceFaceVerificationScreenState
 
   Color _overlayFlashColor = Colors.transparent;
   final List<String> _flashColors = [];
-  final List<Color> _flashColorSequence = [
-    const Color(0xFFFF0000),
-    const Color(0xFF00FF00),
-    const Color(0xFF0000FF),
-  ];
   List<String> _flashColorNames = ['red', 'green', 'blue'];
 
   _LivenessStep _step = _LivenessStep.lookCenter;

@@ -132,30 +132,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     return 'Student';
   }
 
-  String get _fullName {
-    final first = _readStudent(['firstname', 'first_name']);
-    final middle = _readStudent(['middlename', 'middle_name']);
-    final last = _readStudent(['surname', 'lastname', 'last_name']);
-    final extension = _readStudent(['ext', 'extension']);
-
-    final result = [first, middle, last, extension]
-        .where((value) => value.isNotEmpty)
-        .join(' ');
-
-    if (result.isNotEmpty) {
-      return _titleCase(result);
-    }
-
-    final userName =
-        _currentUser?['name']?.toString().trim() ??
-        widget.user?['name']?.toString().trim();
-
-    if (userName != null && userName.isNotEmpty) {
-      return userName;
-    }
-    return 'Student';
-  }
-
   String get _studentNumber {
     return _readStudent(['student_number', 'student_no']);
   }
@@ -437,6 +413,43 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   List<_EventCheckpointInfo> _getEventCheckpoints(EventItem event) {
     final raw = event.raw;
+
+    // 0. Primary parser from EventItem (`days[].slots[]` with morning_* / afternoon_*)
+    final modelCheckpoints = event.todayCheckpoints;
+    if (modelCheckpoints.isNotEmpty) {
+      return modelCheckpoints.map((cp) {
+        final sessionType = cp.isTimeOut
+            ? AttendanceSessionType.timeOut
+            : AttendanceSessionType.timeIn;
+        final isAfternoon = cp.checkpointKey.startsWith('afternoon');
+        final shortLabel =
+            '${isAfternoon ? 'PM' : 'AM'} ${cp.isTimeOut ? 'Out' : 'In'}';
+        final recorded = event.isCheckpointRecorded(
+              cp.slotIndex,
+              cp.checkpointKey,
+            ) ||
+            _readBool(raw['has_${cp.checkpointKey}']) ||
+            _isCheckpointRecordedInHistory(
+              event,
+              slotIndex: cp.slotIndex,
+              checkpointKey: cp.checkpointKey,
+              sessionType: sessionType,
+            );
+
+        return _EventCheckpointInfo(
+          slotIndex: cp.slotIndex,
+          checkpointKey: cp.checkpointKey,
+          label: cp.label,
+          shortLabel: shortLabel,
+          windowText: _formatWindowPair(cp.startTime, cp.endTime),
+          start: _parseTimeToDateTime(cp.startTime),
+          end: _parseTimeToDateTime(cp.endTime),
+          isRecorded: recorded,
+          sessionType: sessionType,
+        );
+      }).toList();
+    }
+
     final dayMap = _resolveActiveDayMap(event);
     final rawSlots = dayMap?['slots'];
 
@@ -450,6 +463,77 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
         final slotIndex =
             int.tryParse(slotMap['slot_index']?.toString() ?? '') ?? i;
+
+        final hasCombinedMorningAfternoon = _firstNonEmpty(slotMap, [
+                  'morning_time_in_start',
+                  'morning_time_out_start',
+                ]) !=
+                null ||
+            _firstNonEmpty(slotMap, [
+                  'afternoon_time_in_start',
+                  'afternoon_time_out_start',
+                ]) !=
+                null;
+
+        if (hasCombinedMorningAfternoon) {
+          void addCombinedSession(
+            String prefix,
+            String labelPrefix,
+            String shortPrefix,
+            bool isTimeIn,
+          ) {
+            final suffix = isTimeIn ? 'time_in' : 'time_out';
+            final key = '${prefix}_$suffix';
+            final startRaw = _firstNonEmpty(slotMap, [
+              '${key}_start',
+              if (prefix == 'morning') '${suffix}_start',
+            ]);
+            final endRaw = _firstNonEmpty(slotMap, [
+              '${key}_end',
+              if (prefix == 'morning') '${suffix}_end',
+            ]);
+            if (startRaw == null && endRaw == null) return;
+
+            final sessionType = isTimeIn
+                ? AttendanceSessionType.timeIn
+                : AttendanceSessionType.timeOut;
+            final recorded = event.isCheckpointRecorded(slotIndex, key) ||
+                _readBool(slotMap['has_$key'] ?? raw['has_$key']) ||
+                _isCheckpointRecordedInHistory(
+                  event,
+                  slotIndex: slotIndex,
+                  checkpointKey: key,
+                  sessionType: sessionType,
+                );
+
+            list.add(
+              _EventCheckpointInfo(
+                slotIndex: slotIndex,
+                checkpointKey: key,
+                label: '$labelPrefix ${isTimeIn ? 'Time-In' : 'Time-Out'}',
+                shortLabel: '$shortPrefix ${isTimeIn ? 'In' : 'Out'}',
+                windowText: _formatWindowPair(startRaw, endRaw),
+                start: startRaw != null ? _parseTimeToDateTime(startRaw) : null,
+                end: endRaw != null ? _parseTimeToDateTime(endRaw) : null,
+                isRecorded: recorded,
+                sessionType: sessionType,
+              ),
+            );
+          }
+
+          if (slotMap['morning_enabled'] != false &&
+              slotMap['has_morning'] != false) {
+            addCombinedSession('morning', 'Morning', 'AM', true);
+            addCombinedSession('morning', 'Morning', 'AM', false);
+          }
+          if (slotMap['afternoon_enabled'] != false &&
+              slotMap['has_afternoon'] != false) {
+            addCombinedSession('afternoon', 'Afternoon', 'PM', true);
+            addCombinedSession('afternoon', 'Afternoon', 'PM', false);
+          }
+          continue;
+        }
+
         final periodRaw =
             (slotMap['period'] ?? slotMap['session'] ?? slotMap['name'] ?? '')
                 .toString()
@@ -716,6 +800,24 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     return null;
   }
 
+  _EventCheckpointInfo? _getNextUpcomingCheckpointForEvent(EventItem event) {
+    if (!event.isToday) return null;
+    final checkpoints = _getEventCheckpoints(event);
+    if (checkpoints.isEmpty) return null;
+
+    final now = DateTime.now();
+    _EventCheckpointInfo? nextCp;
+    for (final cp in checkpoints) {
+      if (cp.isRecorded || cp.start == null) continue;
+      if (cp.start!.isAfter(now)) {
+        if (nextCp == null || cp.start!.isBefore(nextCp.start!)) {
+          nextCp = cp;
+        }
+      }
+    }
+    return nextCp;
+  }
+
   bool _hasRawTimeIn(EventItem event) {
     final raw = event.raw;
     return _readBool(
@@ -910,7 +1012,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         backgroundColor: Theme.of(context).cardColor,
         showDragHandle: true,
         shape: const RoundedRectangleBorder(
-          borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+          borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
         ),
         builder: (BuildContext sheetContext) {
           final isDark = themeController.isDarkMode;
@@ -926,7 +1028,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                     'Select Event',
                     style: TextStyle(
                       fontSize: 18,
-                      fontWeight: FontWeight.w700,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: -0.2,
                       color: isDark ? Colors.white : navy,
                     ),
                   ),
@@ -960,14 +1063,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                         : 'Outside attendance window')));
 
                         return Opacity(
-                          opacity: isActive ? 1.0 : 0.6,
+                          opacity: isActive ? 1.0 : 0.65,
                           child: Container(
                             margin: const EdgeInsets.only(bottom: 10),
                             decoration: BoxDecoration(
                               color: isDark
                                   ? const Color(0xFF1E293B)
                                   : const Color(0xFFF8FAFC),
-                              borderRadius: BorderRadius.circular(12),
+                              borderRadius: BorderRadius.circular(14),
                               border: Border.all(
                                 color: isActive
                                     ? gold
@@ -1055,7 +1158,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   String _formatDate(EventItem event) {
     final parsed = event.date;
     if (parsed != null) {
-      return DateFormat('EEEE, MMMM d, yyyy').format(parsed);
+      return DateFormat('EEE, MMM d, yyyy').format(parsed);
     }
     return event.eventDate.isNotEmpty ? event.eventDate : 'Date TBA';
   }
@@ -1071,10 +1174,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       backgroundColor: Colors.transparent,
       builder: (ctx) {
         return Container(
-          padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+          padding: const EdgeInsets.fromLTRB(20, 10, 20, 24),
           decoration: BoxDecoration(
             color: isDark ? const Color(0xFF1E293B) : Colors.white,
-            borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
           ),
           child: SafeArea(
             child: Column(
@@ -1101,24 +1204,18 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       "$category's Events (${items.length})",
                       style: TextStyle(
                         fontSize: 18,
-                        fontWeight: FontWeight.w700,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: -0.2,
                         color: isDark ? Colors.white : navy,
                       ),
                     ),
-                    IconButton(
-                      onPressed: () => Navigator.pop(ctx),
-                      icon: Icon(
-                        Icons.close_rounded,
-                        color: isDark ? Colors.white70 : muted,
-                        size: 20,
-                      ),
-                    ),
+                    _closeSheetButton(ctx, isDark),
                   ],
                 ),
-                const SizedBox(height: 8),
+                const SizedBox(height: 12),
                 if (items.isEmpty)
                   Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 20),
+                    padding: const EdgeInsets.symmetric(vertical: 24),
                     child: Center(
                       child: Text(
                         isToday
@@ -1148,7 +1245,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                               ? const Color(0xFF0F172A)
                               : const Color(0xFFF8FAFC),
                           shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(12),
+                            borderRadius: BorderRadius.circular(14),
+                            side: BorderSide(
+                              color: isDark
+                                  ? const Color(0xFF334155)
+                                  : const Color(0xFFE2E8F0),
+                            ),
                           ),
                           title: Text(
                             evt.name,
@@ -1182,9 +1284,28 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     );
   }
 
+  Widget _closeSheetButton(BuildContext ctx, bool isDark) {
+    return InkWell(
+      onTap: () => Navigator.pop(ctx),
+      borderRadius: BorderRadius.circular(16),
+      child: Container(
+        width: 32,
+        height: 32,
+        decoration: BoxDecoration(
+          color: isDark ? const Color(0xFF334155) : const Color(0xFFF1F5F9),
+          shape: BoxShape.circle,
+        ),
+        child: Icon(
+          Icons.close_rounded,
+          size: 18,
+          color: isDark ? Colors.white70 : const Color(0xFF475569),
+        ),
+      ),
+    );
+  }
+
   void _showEventDetailModal(EventItem event) {
     final checkpoints = _getEventCheckpoints(event);
-    final isFourCheckpoint = checkpoints.length > 2;
     final count = _getAttendanceCountForEvent(event);
     final total = _getTotalCheckpointsForEvent(event);
     final isCompleted = count >= total;
@@ -1193,12 +1314,26 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final activeCheckpoint = _getActiveCheckpointForEvent(event);
     final activeSession = _getActiveSessionForEvent(event);
     final isWindowActive = activeSession != null;
+    final nextCheckpoint =
+        (!isWindowActive && !isCompleted) ? _getNextUpcomingCheckpointForEvent(event) : null;
     final isDark = themeController.isDarkMode;
 
-    final timeInWindow = _getTimeInWindow(event);
-    final timeOutWindow = _getTimeOutWindow(event);
+    final morningCheckpoints = checkpoints
+        .where((c) => c.checkpointKey.startsWith('morning'))
+        .toList();
+    final afternoonCheckpoints = checkpoints
+        .where((c) => c.checkpointKey.startsWith('afternoon'))
+        .toList();
+    final hasSplitSessions =
+        morningCheckpoints.isNotEmpty && afternoonCheckpoints.isNotEmpty;
+
     final venueLocation =
         event.venue.isNotEmpty ? event.venue : 'Main Campus';
+
+    final surfaceSubtle =
+        isDark ? const Color(0xFF0F172A) : const Color(0xFFF8FAFC);
+    final borderSubtle =
+        isDark ? const Color(0xFF334155) : const Color(0xFFE2E8F0);
 
     showModalBottomSheet<void>(
       context: context,
@@ -1206,10 +1341,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       backgroundColor: Colors.transparent,
       builder: (ctx) {
         return Container(
-          padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+          padding: const EdgeInsets.fromLTRB(20, 10, 20, 24),
           decoration: BoxDecoration(
             color: isDark ? const Color(0xFF1E293B) : Colors.white,
-            borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
           ),
           child: SafeArea(
             child: SingleChildScrollView(
@@ -1240,135 +1375,212 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                             Text(
                               event.name,
                               style: TextStyle(
-                                fontSize: 18,
-                                fontWeight: FontWeight.w700,
+                                fontSize: 19,
+                                fontWeight: FontWeight.w800,
+                                letterSpacing: -0.3,
                                 color: isDark ? Colors.white : navy,
                               ),
                             ),
-                            const SizedBox(height: 6),
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 9,
-                                vertical: 4,
-                              ),
-                              decoration: BoxDecoration(
-                                color: isCompleted
-                                    ? const Color(0xFFDCFCE7)
-                                    : (hasPartial
-                                        ? const Color(0xFFFEF3C7)
-                                        : (isDark
-                                            ? const Color(0xFF334155)
-                                            : const Color(0xFFEEF2FF))),
-                                borderRadius: BorderRadius.circular(6),
-                              ),
-                              child: Text(
-                                isCompleted
-                                    ? 'Completed ($count/$total)'
-                                    : (hasPartial
-                                        ? 'Recorded ($count/$total)'
-                                        : 'Attendance Status ($count/$total)'),
+                            if (event.description.isNotEmpty) ...[
+                              const SizedBox(height: 4),
+                              Text(
+                                event.description,
                                 style: TextStyle(
-                                  fontSize: 11.5,
-                                  fontWeight: FontWeight.w700,
-                                  color: isCompleted
-                                      ? const Color(0xFF15803D)
-                                      : (hasPartial
-                                          ? const Color(0xFF92400E)
-                                          : (isDark ? gold : navy)),
+                                  fontSize: 13,
+                                  height: 1.35,
+                                  color: isDark
+                                      ? const Color(0xFF94A3B8)
+                                      : muted,
                                 ),
                               ),
-                            ),
+                            ],
                           ],
                         ),
                       ),
-                      IconButton(
-                        onPressed: () => Navigator.pop(ctx),
-                        icon: Icon(
-                          Icons.close_rounded,
-                          color: isDark ? Colors.white70 : muted,
-                          size: 20,
+                      const SizedBox(width: 12),
+                      _closeSheetButton(ctx, isDark),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 4.5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: isCompleted
+                              ? const Color(0xFFDCFCE7)
+                              : (isWindowActive
+                                  ? const Color(0xFFFEF3C7)
+                                  : (hasPartial
+                                      ? const Color(0xFFFEF3C7)
+                                      : (isDark
+                                          ? const Color(0xFF334155)
+                                          : const Color(0xFFEEF2FF)))),
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Text(
+                          isCompleted
+                              ? 'Completed ($count/$total)'
+                              : (isWindowActive
+                                  ? '${activeCheckpoint?.label ?? 'Check-In'} Open'
+                                  : '$count of $total Checkpoints'),
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w700,
+                            color: isCompleted
+                                ? const Color(0xFF15803D)
+                                : (isWindowActive || hasPartial
+                                    ? const Color(0xFFB45309)
+                                    : (isDark ? gold : navy)),
+                          ),
                         ),
                       ),
                     ],
                   ),
-                  if (event.description.isNotEmpty) ...[
-                    const SizedBox(height: 12),
-                    Text(
-                      event.description,
-                      style: TextStyle(
-                        fontSize: 13,
-                        height: 1.4,
-                        color: isDark
-                            ? const Color(0xFFCBD5E1)
-                            : const Color(0xFF334155),
-                      ),
-                    ),
-                  ],
                   const SizedBox(height: 16),
-                  Divider(
-                    height: 1,
-                    color: isDark
-                        ? const Color(0xFF334155)
-                        : const Color(0xFFE2E8F0),
+                  // Compact Date & Venue Bar
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 12,
+                    ),
+                    decoration: BoxDecoration(
+                      color: surfaceSubtle,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: borderSubtle),
+                    ),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Row(
+                            children: [
+                              Icon(
+                                Icons.calendar_today_rounded,
+                                size: 15,
+                                color: isDark ? gold : navy,
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  _formatDate(event),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: isDark
+                                        ? Colors.white
+                                        : const Color(0xFF0F172A),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        Container(
+                          width: 1,
+                          height: 18,
+                          margin: const EdgeInsets.symmetric(horizontal: 10),
+                          color: borderSubtle,
+                        ),
+                        Expanded(
+                          child: Row(
+                            children: [
+                              const Icon(
+                                Icons.place_outlined,
+                                size: 16,
+                                color: Color(0xFFD97706),
+                              ),
+                              const SizedBox(width: 6),
+                              Expanded(
+                                child: Text(
+                                  venueLocation,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: isDark
+                                        ? Colors.white
+                                        : const Color(0xFF0F172A),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
-                  const SizedBox(height: 14),
-                  _modalDetailRow(
-                    Icons.person_outline_rounded,
-                    'Student',
-                    _fullName,
-                    const Color(0xFF3B82F6),
+                  const SizedBox(height: 18),
+                  Text(
+                    'ATTENDANCE WINDOWS',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 0.7,
+                      color: isDark ? const Color(0xFF94A3B8) : muted,
+                    ),
                   ),
-                  const SizedBox(height: 10),
-                  _modalDetailRow(
-                    Icons.calendar_today_rounded,
-                    'Date',
-                    _formatDate(event),
-                    navy,
-                  ),
-                  if (isFourCheckpoint) ...[
-                    for (final cp in checkpoints) ...[
-                      const SizedBox(height: 10),
-                      _modalDetailRow(
-                        cp.isRecorded
-                            ? Icons.check_circle_rounded
-                            : (cp.sessionType == AttendanceSessionType.timeIn
-                                ? Icons.login_rounded
-                                : Icons.logout_rounded),
-                        cp.label,
-                        cp.isRecorded
-                            ? '${cp.windowText} • Recorded'
-                            : cp.windowText,
-                        cp.isRecorded
-                            ? const Color(0xFF16A34A)
-                            : (cp.sessionType == AttendanceSessionType.timeIn
-                                ? const Color(0xFF16A34A)
-                                : const Color(0xFFDC2626)),
-                      ),
-                    ],
-                  ] else ...[
-                    const SizedBox(height: 10),
-                    _modalDetailRow(
-                      Icons.login_rounded,
-                      'Time-In Window',
-                      timeInWindow,
-                      const Color(0xFF16A34A),
+                  const SizedBox(height: 8),
+                  if (hasSplitSessions) ...[
+                    _buildModalSessionCard(
+                      title: 'Morning Session',
+                      items: morningCheckpoints,
+                      activeCheckpoint: activeCheckpoint,
+                      isDark: isDark,
+                      surfaceColor: surfaceSubtle,
+                      borderColor: borderSubtle,
                     ),
                     const SizedBox(height: 10),
-                    _modalDetailRow(
-                      Icons.logout_rounded,
-                      'Time-Out Window',
-                      timeOutWindow,
-                      const Color(0xFFDC2626),
+                    _buildModalSessionCard(
+                      title: 'Afternoon Session',
+                      items: afternoonCheckpoints,
+                      activeCheckpoint: activeCheckpoint,
+                      isDark: isDark,
+                      surfaceColor: surfaceSubtle,
+                      borderColor: borderSubtle,
+                    ),
+                  ] else if (checkpoints.isNotEmpty) ...[
+                    _buildModalSessionCard(
+                      title: 'Schedule',
+                      items: checkpoints,
+                      activeCheckpoint: activeCheckpoint,
+                      isDark: isDark,
+                      surfaceColor: surfaceSubtle,
+                      borderColor: borderSubtle,
+                    ),
+                  ] else ...[
+                    Container(
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: surfaceSubtle,
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(color: borderSubtle),
+                      ),
+                      child: Column(
+                        children: [
+                          _buildModalFallbackRow(
+                            label: 'Time-In',
+                            window: _getTimeInWindow(event),
+                            isRecorded: _hasTimeInForEvent(event),
+                            isDark: isDark,
+                          ),
+                          Divider(height: 18, color: borderSubtle),
+                          _buildModalFallbackRow(
+                            label: 'Time-Out',
+                            window: _getTimeOutWindow(event),
+                            isRecorded: _hasTimeOutForEvent(event),
+                            isDark: isDark,
+                          ),
+                        ],
+                      ),
                     ),
                   ],
-                  const SizedBox(height: 10),
-                  _modalDetailRow(
-                    Icons.place_outlined,
-                    'Venue',
-                    venueLocation,
-                    const Color(0xFFD97706),
-                  ),
-                  const SizedBox(height: 22),
+                  const SizedBox(height: 20),
                   if (isWindowActive && !isCompleted)
                     SizedBox(
                       width: double.infinity,
@@ -1382,7 +1594,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                           backgroundColor: isDark ? gold : navy,
                           foregroundColor: isDark ? navy : Colors.white,
                           shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(12),
+                            borderRadius: BorderRadius.circular(14),
                           ),
                           elevation: 0,
                         ),
@@ -1392,10 +1604,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                         ),
                         label: Text(
                           activeCheckpoint != null
-                              ? 'Verify ${activeCheckpoint.label} Now'
+                              ? 'Verify ${activeCheckpoint.label}'
                               : (activeSession == AttendanceSessionType.timeOut
-                                  ? 'Verify Time-Out Now'
-                                  : 'Verify Time-In Now'),
+                                  ? 'Verify Time-Out'
+                                  : 'Verify Time-In'),
                           style: const TextStyle(
                             fontSize: 14,
                             fontWeight: FontWeight.w700,
@@ -1408,13 +1620,18 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       width: double.infinity,
                       padding: const EdgeInsets.symmetric(
                         vertical: 12,
-                        horizontal: 16,
+                        horizontal: 14,
                       ),
                       decoration: BoxDecoration(
-                        color: isDark
-                            ? const Color(0xFF0F172A)
-                            : const Color(0xFFF1F5F9),
+                        color: isCompleted
+                            ? const Color(0xFF16A34A).withValues(alpha: 0.1)
+                            : surfaceSubtle,
                         borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                          color: isCompleted
+                              ? const Color(0xFF16A34A).withValues(alpha: 0.3)
+                              : borderSubtle,
+                        ),
                       ),
                       child: Row(
                         mainAxisAlignment: MainAxisAlignment.center,
@@ -1422,24 +1639,37 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                           Icon(
                             isCompleted
                                 ? Icons.check_circle_rounded
-                                : Icons.lock_outline_rounded,
-                            size: 16,
-                            color:
-                                isCompleted ? const Color(0xFF16A34A) : muted,
+                                : (nextCheckpoint != null
+                                    ? Icons.schedule_rounded
+                                    : Icons.lock_outline_rounded),
+                            size: 15,
+                            color: isCompleted
+                                ? const Color(0xFF16A34A)
+                                : (nextCheckpoint != null
+                                    ? (isDark ? gold : navy)
+                                    : muted),
                           ),
                           const SizedBox(width: 8),
-                          Text(
-                            isCompleted
-                                ? 'Attendance completed for this event.'
-                                : 'Attendance window is currently closed.',
-                            style: TextStyle(
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w600,
-                              color: isCompleted
-                                  ? const Color(0xFF16A34A)
-                                  : (isDark
-                                      ? const Color(0xFF94A3B8)
-                                      : const Color(0xFF64748B)),
+                          Flexible(
+                            child: Text(
+                              isCompleted
+                                  ? 'All checkpoints recorded for this event.'
+                                  : (nextCheckpoint != null
+                                      ? 'Next: ${nextCheckpoint.label} at ${_formatDateTime12Hour(nextCheckpoint.start!)}'
+                                      : 'Attendance window is currently closed.'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                                color: isCompleted
+                                    ? const Color(0xFF16A34A)
+                                    : (nextCheckpoint != null
+                                        ? (isDark ? gold : navy)
+                                        : (isDark
+                                            ? const Color(0xFF94A3B8)
+                                            : const Color(0xFF475569))),
+                              ),
                             ),
                           ),
                         ],
@@ -1454,50 +1684,171 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     );
   }
 
-  Widget _modalDetailRow(
-    IconData icon,
-    String label,
-    String value,
-    Color iconColor,
-  ) {
-    final isDark = themeController.isDarkMode;
-    final effectiveColor =
-        (isDark && iconColor == navy) ? gold : iconColor;
+  Widget _buildModalSessionCard({
+    required String title,
+    required List<_EventCheckpointInfo> items,
+    required _EventCheckpointInfo? activeCheckpoint,
+    required bool isDark,
+    required Color surfaceColor,
+    required Color borderColor,
+  }) {
+    return Container(
+      padding: const EdgeInsets.all(13),
+      decoration: BoxDecoration(
+        color: surfaceColor,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: borderColor),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            title,
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w700,
+              color: isDark ? const Color(0xFF94A3B8) : muted,
+            ),
+          ),
+          const SizedBox(height: 10),
+          for (int i = 0; i < items.length; i++) ...[
+            if (i > 0) Divider(height: 16, color: borderColor),
+            Builder(
+              builder: (_) {
+                final cp = items[i];
+                final isOpen =
+                    activeCheckpoint?.checkpointKey == cp.checkpointKey;
+                final shortName =
+                    cp.sessionType == AttendanceSessionType.timeIn
+                        ? 'Time-In'
+                        : 'Time-Out';
 
+                final Color dotColor = cp.isRecorded
+                    ? const Color(0xFF16A34A)
+                    : (isOpen
+                        ? const Color(0xFFD97706)
+                        : (cp.sessionType == AttendanceSessionType.timeIn
+                            ? const Color(0xFF10B981)
+                            : const Color(0xFF64748B)));
+
+                final String badgeText = cp.isRecorded
+                    ? 'Recorded'
+                    : (isOpen ? 'Open' : 'Closed');
+
+                final Color badgeBg = cp.isRecorded
+                    ? const Color(0xFFDCFCE7)
+                    : (isOpen
+                        ? const Color(0xFFFEF3C7)
+                        : (isDark
+                            ? const Color(0xFF1E293B)
+                            : const Color(0xFFE2E8F0).withValues(alpha: 0.7)));
+
+                final Color badgeFg = cp.isRecorded
+                    ? const Color(0xFF15803D)
+                    : (isOpen
+                        ? const Color(0xFFB45309)
+                        : (isDark
+                            ? const Color(0xFF94A3B8)
+                            : const Color(0xFF475569)));
+
+                return Row(
+                  children: [
+                    Icon(
+                      cp.isRecorded
+                          ? Icons.check_circle_rounded
+                          : Icons.radio_button_checked_rounded,
+                      size: 15,
+                      color: dotColor,
+                    ),
+                    const SizedBox(width: 9),
+                    SizedBox(
+                      width: 66,
+                      child: Text(
+                        shortName,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: isDark
+                              ? const Color(0xFFCBD5E1)
+                              : const Color(0xFF475569),
+                        ),
+                      ),
+                    ),
+                    Expanded(
+                      child: Text(
+                        cp.windowText,
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
+                          color:
+                              isDark ? Colors.white : const Color(0xFF0F172A),
+                        ),
+                      ),
+                    ),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 2.5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: badgeBg,
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Text(
+                        badgeText,
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w700,
+                          color: badgeFg,
+                        ),
+                      ),
+                    ),
+                  ],
+                );
+              },
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildModalFallbackRow({
+    required String label,
+    required String window,
+    required bool isRecorded,
+    required bool isDark,
+  }) {
     return Row(
       children: [
-        Container(
-          width: 32,
-          height: 32,
-          decoration: BoxDecoration(
-            color: effectiveColor.withValues(alpha: 0.1),
-            borderRadius: BorderRadius.circular(8),
-          ),
-          child: Icon(icon, size: 16, color: effectiveColor),
+        Icon(
+          isRecorded
+              ? Icons.check_circle_rounded
+              : Icons.radio_button_checked_rounded,
+          size: 15,
+          color: isRecorded ? const Color(0xFF16A34A) : muted,
         ),
-        const SizedBox(width: 12),
+        const SizedBox(width: 9),
+        SizedBox(
+          width: 66,
+          child: Text(
+            label,
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w600,
+              color:
+                  isDark ? const Color(0xFFCBD5E1) : const Color(0xFF475569),
+            ),
+          ),
+        ),
         Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                label,
-                style: const TextStyle(
-                  fontSize: 11,
-                  color: muted,
-                  fontWeight: FontWeight.w500,
-                ),
-              ),
-              const SizedBox(height: 1),
-              Text(
-                value,
-                style: TextStyle(
-                  fontSize: 13,
-                  fontWeight: FontWeight.w600,
-                  color: isDark ? Colors.white : const Color(0xFF0F172A),
-                ),
-              ),
-            ],
+          child: Text(
+            window,
+            style: TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w700,
+              color: isDark ? Colors.white : const Color(0xFF0F172A),
+            ),
           ),
         ),
       ],
@@ -1591,6 +1942,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
 
     final rawStart = _extractEventProperty(event, [
+          'morning_time_in_start',
           'time_in_start',
           'timeInStart',
           'time_in_start_time',
@@ -1607,6 +1959,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         event.startTime;
 
     final rawEnd = _extractEventProperty(event, [
+      'morning_time_in_end',
       'time_in_end',
       'timeInEnd',
       'time_in_end_time',
@@ -1629,6 +1982,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
 
     final rawOutStart = _extractEventProperty(event, [
+      'morning_time_out_start',
       'time_out_start',
       'timeOutStart',
       'time_out_start_time',
@@ -1680,6 +2034,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
 
     final rawEnd = _extractEventProperty(event, [
+          'morning_time_out_end',
           'time_out_end',
           'timeOutEnd',
           'time_out_end_time',
@@ -1696,6 +2051,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         event.endTime;
 
     final rawStart = _extractEventProperty(event, [
+      'morning_time_out_start',
       'time_out_start',
       'timeOutStart',
       'time_out_start_time',
@@ -1718,6 +2074,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
 
     final rawInEnd = _extractEventProperty(event, [
+      'morning_time_in_end',
       'time_in_end',
       'timeInEnd',
       'time_in_end_time',
@@ -1811,7 +2168,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           backgroundColor:
               isDark ? const Color(0xFF0F172A) : const Color(0xFFF4F6FA),
           appBar: PreferredSize(
-            preferredSize: const Size.fromHeight(68),
+            preferredSize: const Size.fromHeight(66),
             child: Container(
               decoration: BoxDecoration(
                 color: isDark ? const Color(0xFF1E293B) : navy,
@@ -1837,8 +2194,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                           customBorder: const CircleBorder(),
                           onTap: _dashboardBusy ? null : _reloadPage,
                           child: SizedBox(
-                            width: 48,
-                            height: 48,
+                            width: 44,
+                            height: 44,
                             child: Container(
                               decoration: BoxDecoration(
                                 color: Colors.white,
@@ -1873,28 +2230,18 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                               color: Colors.white,
                               fontSize: 15,
                               fontWeight: FontWeight.w700,
-                              letterSpacing: 0.1,
+                              letterSpacing: -0.1,
                             ),
                           ),
                           if (_studentNumber.isNotEmpty) ...[
                             const SizedBox(height: 2),
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 7,
-                                vertical: 1.5,
-                              ),
-                              decoration: BoxDecoration(
-                                color: Colors.white.withValues(alpha: 0.12),
-                                borderRadius: BorderRadius.circular(6),
-                              ),
-                              child: Text(
-                                _studentNumber,
-                                style: const TextStyle(
-                                  color: gold,
-                                  fontSize: 10.5,
-                                  fontWeight: FontWeight.w600,
-                                  letterSpacing: 0.4,
-                                ),
+                            Text(
+                              _studentNumber,
+                              style: const TextStyle(
+                                color: gold,
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                                letterSpacing: 0.4,
                               ),
                             ),
                           ],
@@ -1908,9 +2255,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                           padding: const EdgeInsets.all(2),
                           decoration: BoxDecoration(
                             shape: BoxShape.circle,
-                            border: Border.all(color: gold, width: 1.8),
+                            border: Border.all(color: gold, width: 1.6),
                           ),
-                          child: _profileAvatar(radius: 17),
+                          child: _profileAvatar(radius: 16),
                         ),
                       ),
                     ],
@@ -1947,7 +2294,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       else
                         ..._todayEvents.map(
                           (evt) => Padding(
-                            padding: const EdgeInsets.only(bottom: 10),
+                            padding: const EdgeInsets.only(bottom: 12),
                             child: _buildEventCard(evt, today: true),
                           ),
                         ),
@@ -1979,7 +2326,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   BoxDecoration _cardDecoration(bool isDark, {Color? borderColor}) {
     return BoxDecoration(
       color: isDark ? const Color(0xFF1E293B) : Colors.white,
-      borderRadius: BorderRadius.circular(14),
+      borderRadius: BorderRadius.circular(16),
       border: Border.all(
         color: borderColor ??
             (isDark ? const Color(0xFF334155) : const Color(0xFFE2E8F0)),
@@ -1988,9 +2335,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           ? null
           : [
               BoxShadow(
-                color: const Color(0xFF0F172A).withValues(alpha: 0.04),
-                blurRadius: 10,
-                offset: const Offset(0, 3),
+                color: const Color(0xFF0F172A).withValues(alpha: 0.035),
+                blurRadius: 12,
+                offset: const Offset(0, 4),
               ),
             ],
     );
@@ -2009,9 +2356,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             Text(
               'Dashboard',
               style: TextStyle(
-                fontSize: 19,
+                fontSize: 20,
                 fontWeight: FontWeight.w800,
-                letterSpacing: -0.3,
+                letterSpacing: -0.4,
                 color: isDark ? Colors.white : navy,
               ),
             ),
@@ -2111,10 +2458,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       decoration: _cardDecoration(isDark),
       child: Material(
         color: Colors.transparent,
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(16),
         child: InkWell(
           onTap: onTap,
-          borderRadius: BorderRadius.circular(14),
+          borderRadius: BorderRadius.circular(16),
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 13),
             child: Column(
@@ -2272,10 +2619,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final isDark = themeController.isDarkMode;
 
     final checkpoints = _getEventCheckpoints(event);
-    final isFourCheckpoint = checkpoints.length > 2;
-
-    final timeInWindow = _getTimeInWindow(event);
-    final timeOutWindow = _getTimeOutWindow(event);
+    final morningCheckpoints = checkpoints
+        .where((c) => c.checkpointKey.startsWith('morning'))
+        .toList();
+    final afternoonCheckpoints = checkpoints
+        .where((c) => c.checkpointKey.startsWith('afternoon'))
+        .toList();
+    final hasSplitSessions =
+        morningCheckpoints.isNotEmpty && afternoonCheckpoints.isNotEmpty;
 
     final count = _getAttendanceCountForEvent(event);
     final total = _getTotalCheckpointsForEvent(event);
@@ -2295,7 +2646,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 ? 'Time-Out Open'
                 : (activeSession == AttendanceSessionType.timeIn
                     ? 'Time-In Open'
-                    : (hasPartial ? '$count/$total Recorded' : '0/$total'))));
+                    : (hasPartial ? '$count/$total Recorded' : '$count/$total'))));
 
     final Color statusBg = isCompleted
         ? (isDark ? const Color(0xFF064E3B) : const Color(0xFFDCFCE7))
@@ -2326,9 +2677,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       decoration: _cardDecoration(isDark, borderColor: cardBorder),
       child: Material(
         color: Colors.transparent,
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(16),
         child: InkWell(
-          borderRadius: BorderRadius.circular(14),
+          borderRadius: BorderRadius.circular(16),
           onTap: () => _showEventDetailModal(event),
           child: Padding(
             padding: const EdgeInsets.all(14),
@@ -2343,28 +2694,64 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
+                      // Title, Venue subtitle, and Status Pill
                       Row(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Expanded(
-                            child: Text(
-                              event.name,
-                              style: TextStyle(
-                                fontSize: 15,
-                                fontWeight: FontWeight.w700,
-                                color: isDark ? Colors.white : navy,
-                              ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  event.name,
+                                  style: TextStyle(
+                                    fontSize: 15.5,
+                                    fontWeight: FontWeight.w800,
+                                    letterSpacing: -0.2,
+                                    color: isDark ? Colors.white : navy,
+                                  ),
+                                ),
+                                if (hasVenue) ...[
+                                  const SizedBox(height: 3),
+                                  Row(
+                                    children: [
+                                      Icon(
+                                        Icons.place_outlined,
+                                        size: 13,
+                                        color: isDark
+                                            ? const Color(0xFF94A3B8)
+                                            : muted,
+                                      ),
+                                      const SizedBox(width: 3),
+                                      Expanded(
+                                        child: Text(
+                                          event.venue,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w500,
+                                            color: isDark
+                                                ? const Color(0xFF94A3B8)
+                                                : muted,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ],
+                              ],
                             ),
                           ),
                           const SizedBox(width: 8),
                           Container(
                             padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 3,
+                              horizontal: 9,
+                              vertical: 4,
                             ),
                             decoration: BoxDecoration(
                               color: statusBg,
-                              borderRadius: BorderRadius.circular(6),
+                              borderRadius: BorderRadius.circular(8),
                             ),
                             child: Row(
                               mainAxisSize: MainAxisSize.min,
@@ -2383,7 +2770,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                 Text(
                                   statusLabel,
                                   style: TextStyle(
-                                    fontSize: 10.5,
+                                    fontSize: 11,
                                     fontWeight: FontWeight.w700,
                                     color: statusFg,
                                   ),
@@ -2393,52 +2780,71 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                           ),
                         ],
                       ),
-                      const SizedBox(height: 10),
-                      if (isFourCheckpoint) ...[
-                        for (int i = 0; i < checkpoints.length; i++) ...[
-                          if (i > 0) const SizedBox(height: 5),
-                          _scheduleIconLine(
-                            icon: checkpoints[i].isRecorded
-                                ? Icons.check_circle_rounded
-                                : (checkpoints[i].sessionType ==
-                                        AttendanceSessionType.timeIn
-                                    ? Icons.login_rounded
-                                    : Icons.logout_rounded),
-                            iconColor: checkpoints[i].isRecorded
-                                ? const Color(0xFF16A34A)
-                                : (checkpoints[i].sessionType ==
-                                        AttendanceSessionType.timeIn
-                                    ? const Color(0xFF16A34A)
-                                    : const Color(0xFFDC2626)),
-                            text:
-                                '${checkpoints[i].label}: ${checkpoints[i].windowText}',
-                            isDark: isDark,
-                          ),
-                        ],
-                      ] else ...[
-                        _scheduleIconLine(
-                          icon: Icons.login_rounded,
-                          iconColor: const Color(0xFF16A34A),
-                          text: 'Time-In: $timeInWindow',
-                          isDark: isDark,
+                      const SizedBox(height: 12),
+                      // Compact 2-Column Schedule Grid
+                      if (hasSplitSessions)
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Expanded(
+                              child: _buildCardSessionBox(
+                                title: 'MORNING',
+                                items: morningCheckpoints,
+                                isDark: isDark,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: _buildCardSessionBox(
+                                title: 'AFTERNOON',
+                                items: afternoonCheckpoints,
+                                isDark: isDark,
+                              ),
+                            ),
+                          ],
+                        )
+                      else if (checkpoints.isNotEmpty)
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            for (int i = 0; i < checkpoints.length; i++) ...[
+                              if (i > 0) const SizedBox(width: 8),
+                              Expanded(
+                                child: _buildCardSingleCheckpointBox(
+                                  title: checkpoints[i].sessionType ==
+                                          AttendanceSessionType.timeIn
+                                      ? 'TIME-IN'
+                                      : 'TIME-OUT',
+                                  windowText: checkpoints[i].windowText,
+                                  isRecorded: checkpoints[i].isRecorded,
+                                  isDark: isDark,
+                                ),
+                              ),
+                            ],
+                          ],
+                        )
+                      else
+                        Row(
+                          children: [
+                            Expanded(
+                              child: _buildCardSingleCheckpointBox(
+                                title: 'TIME-IN',
+                                windowText: _getTimeInWindow(event),
+                                isRecorded: _hasTimeInForEvent(event),
+                                isDark: isDark,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: _buildCardSingleCheckpointBox(
+                                title: 'TIME-OUT',
+                                windowText: _getTimeOutWindow(event),
+                                isRecorded: _hasTimeOutForEvent(event),
+                                isDark: isDark,
+                              ),
+                            ),
+                          ],
                         ),
-                        const SizedBox(height: 5),
-                        _scheduleIconLine(
-                          icon: Icons.logout_rounded,
-                          iconColor: const Color(0xFFDC2626),
-                          text: 'Time-Out: $timeOutWindow',
-                          isDark: isDark,
-                        ),
-                      ],
-                      if (hasVenue) ...[
-                        const SizedBox(height: 5),
-                        _scheduleIconLine(
-                          icon: Icons.place_outlined,
-                          iconColor: const Color(0xFF2563EB),
-                          text: event.venue,
-                          isDark: isDark,
-                        ),
-                      ],
                     ],
                   ),
                 ),
@@ -2446,6 +2852,127 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             ),
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _buildCardSessionBox({
+    required String title,
+    required List<_EventCheckpointInfo> items,
+    required bool isDark,
+  }) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+      decoration: BoxDecoration(
+        color: isDark ? const Color(0xFF0F172A) : const Color(0xFFF8FAFC),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(
+          color: isDark ? const Color(0xFF1E293B) : const Color(0xFFE2E8F0),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            title,
+            style: TextStyle(
+              fontSize: 9.5,
+              fontWeight: FontWeight.w800,
+              letterSpacing: 0.6,
+              color: isDark ? const Color(0xFF94A3B8) : muted,
+            ),
+          ),
+          const SizedBox(height: 6),
+          for (int i = 0; i < items.length; i++) ...[
+            if (i > 0) const SizedBox(height: 4),
+            Row(
+              children: [
+                Icon(
+                  items[i].isRecorded
+                      ? Icons.check_circle_rounded
+                      : Icons.circle,
+                  size: items[i].isRecorded ? 12 : 6,
+                  color: items[i].isRecorded
+                      ? const Color(0xFF16A34A)
+                      : (items[i].sessionType == AttendanceSessionType.timeIn
+                          ? const Color(0xFF10B981)
+                          : const Color(0xFF94A3B8)),
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    items[i].windowText,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      color: isDark
+                          ? const Color(0xFFE2E8F0)
+                          : const Color(0xFF1E293B),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCardSingleCheckpointBox({
+    required String title,
+    required String windowText,
+    required bool isRecorded,
+    required bool isDark,
+  }) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+      decoration: BoxDecoration(
+        color: isDark ? const Color(0xFF0F172A) : const Color(0xFFF8FAFC),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(
+          color: isDark ? const Color(0xFF1E293B) : const Color(0xFFE2E8F0),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Text(
+                title,
+                style: TextStyle(
+                  fontSize: 9.5,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: 0.6,
+                  color: isDark ? const Color(0xFF94A3B8) : muted,
+                ),
+              ),
+              if (isRecorded) ...[
+                const Spacer(),
+                const Icon(
+                  Icons.check_circle_rounded,
+                  size: 12,
+                  color: Color(0xFF16A34A),
+                ),
+              ],
+            ],
+          ),
+          const SizedBox(height: 5),
+          Text(
+            windowText,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w600,
+              color:
+                  isDark ? const Color(0xFFE2E8F0) : const Color(0xFF1E293B),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -2489,32 +3016,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     );
   }
 
-  Widget _scheduleIconLine({
-    required IconData icon,
-    required Color iconColor,
-    required String text,
-    required bool isDark,
-  }) {
-    return Row(
-      children: [
-        Icon(icon, size: 14, color: iconColor),
-        const SizedBox(width: 7),
-        Expanded(
-          child: Text(
-            text,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.w500,
-              color: isDark ? const Color(0xFFCBD5E1) : const Color(0xFF475569),
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-
   Widget _buildPendingOfflineCard() {
     final syncing = _syncingOffline;
 
@@ -2523,7 +3024,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
         color: const Color(0xFFFFFBEB),
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(14),
         border: Border.all(color: gold.withValues(alpha: 0.65)),
       ),
       child: Row(
