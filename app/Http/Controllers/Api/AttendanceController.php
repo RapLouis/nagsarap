@@ -19,6 +19,14 @@ use ReflectionMethod;
 
 class AttendanceController extends Controller
 {
+    private const REVIEWER_STUDENT_NUMBER = '23-999999';
+
+    private function isReviewerAccount($student): bool
+    {
+        return $student !== null
+            && trim((string) $student->student_number) === self::REVIEWER_STUDENT_NUMBER;
+    }
+
     public function analyzeLivenessFrame(
         Request $request,
         BiometricService $bio
@@ -26,6 +34,19 @@ class AttendanceController extends Controller
         $request->validate([
             'frame' => ['required', 'image', 'mimes:jpeg,jpg,png', 'max:5048'],
         ]);
+
+        if ($this->isReviewerAccount($request->user()?->student)) {
+            return response()->json([
+                'success' => true,
+                'code' => 'LIVENESS_FRAME_ANALYZED',
+                'message' => 'Attendance liveness frame analyzed.',
+                'data' => [
+                    'passed' => true,
+                    'face_detected' => true,
+                    'detail' => 'Reviewer account frame accepted.',
+                ],
+            ]);
+        }
 
         try {
             return response()->json([
@@ -78,9 +99,10 @@ class AttendanceController extends Controller
             ], 403);
         }
 
+        $isReviewer = $this->isReviewerAccount($student);
         $event = Event::with('days')->findOrFail($validated['event_id']);
 
-        if (!$event->is_active) {
+        if (!$event->is_active && !$isReviewer) {
             return response()->json([
                 'success' => false,
                 'code' => 'EVENT_INACTIVE',
@@ -105,14 +127,25 @@ class AttendanceController extends Controller
                 checkpointKey: $checkpointKey,
                 type: $type
             );
-            $slots->guard($student->student_id, $event->event_id, $resolved);
+            if (!$isReviewer) {
+                $slots->guard($student->student_id, $event->event_id, $resolved);
+            }
         } catch (AttendanceException $e) {
-            return response()->json([
-                'success' => false,
-                'code' => $e->errorCode,
-                'message' => $e->getMessage(),
-                'data' => $e->data,
-            ], $e->httpStatus);
+            if (!$isReviewer) {
+                return response()->json([
+                    'success' => false,
+                    'code' => $e->errorCode,
+                    'message' => $e->getMessage(),
+                    'data' => $e->data,
+                ], $e->httpStatus);
+            }
+
+            // Allow reviewer to test even outside scheduled checkpoint hours
+            $resolved = [
+                'index' => $slotIndex ?? 0,
+                'type' => $type ?? 'in',
+                'checkpoint_key' => $checkpointKey ?? 'morning_time_in',
+            ];
         }
 
         // 2. Consume Liveness Challenge Nonce
@@ -148,51 +181,67 @@ class AttendanceController extends Controller
         }
 
         // 3. Biometric Liveness Verification
-        try {
-            $liveness = !empty($flashFrames)
-                ? $bio->verifyLiveness(
-                    $direction,
-                    $request->file('center_frame'),
-                    $request->file('turned_frame'),
-                    $flashFrames,
-                    $flashColors
-                )
-                : $bio->verifyLiveness(
-                    $direction,
-                    $request->file('center_frame'),
-                    $request->file('turned_frame')
-                );
-        } catch (\Throwable $e) {
-            $this->notify($request, $event, false, $e->getMessage());
+        if ($isReviewer) {
+            $liveness = [
+                'passed' => true,
+                'score' => 1.0,
+                'detail' => 'Reviewer account liveness check bypassed.',
+            ];
+        } else {
+            try {
+                $liveness = !empty($flashFrames)
+                    ? $bio->verifyLiveness(
+                        $direction,
+                        $request->file('center_frame'),
+                        $request->file('turned_frame'),
+                        $flashFrames,
+                        $flashColors
+                    )
+                    : $bio->verifyLiveness(
+                        $direction,
+                        $request->file('center_frame'),
+                        $request->file('turned_frame')
+                    );
+            } catch (\Throwable $e) {
+                $this->notify($request, $event, false, $e->getMessage());
 
-            return response()->json([
-                'success' => false,
-                'code' => 'LIVENESS_FAILED',
-                'message' => $e->getMessage(),
-            ], 422);
+                return response()->json([
+                    'success' => false,
+                    'code' => 'LIVENESS_FAILED',
+                    'message' => $e->getMessage(),
+                ], 422);
+            }
+
+            if (!($liveness['passed'] ?? false)) {
+                $message = $liveness['detail'] ?? 'Liveness verification failed.';
+                $this->notify($request, $event, false, $message);
+
+                return response()->json([
+                    'success' => false,
+                    'code' => 'LIVENESS_FAILED',
+                    'message' => $message,
+                    'data' => ['direction' => $direction],
+                ], 422);
+            }
         }
 
-        if (!($liveness['passed'] ?? false)) {
-            $message = $liveness['detail'] ?? 'Liveness verification failed.';
-            $this->notify($request, $event, false, $message);
+        // Use event venue coordinates for the reviewer account so remote testing passes geofence
+        $effectiveLat = ($isReviewer && $event->latitude !== null)
+            ? (float) $event->latitude
+            : (float) $validated['latitude'];
+        $effectiveLng = ($isReviewer && $event->longitude !== null)
+            ? (float) $event->longitude
+            : (float) $validated['longitude'];
 
-            return response()->json([
-                'success' => false,
-                'code' => 'LIVENESS_FAILED',
-                'message' => $message,
-                'data' => ['direction' => $direction],
-            ], 422);
-        }
-
-        // 4. Record Attendance via Teammate's AttendanceService (parameter-order safe)
+        // 4. Record Attendance via AttendanceService (parameter-order safe)
         try {
             $attendance = $this->invokeRecordSafely(
                 service: $service,
                 user: $user,
                 event: $event,
                 liveCameraFrame: $request->file('center_frame'),
-                latitude: (float) $validated['latitude'],
-                longitude: (float) $validated['longitude'],
+                latitude: $effectiveLat,
+                longitude: $effectiveLng,
                 locationAccuracy: isset($validated['location_accuracy'])
                     ? (float) $validated['location_accuracy']
                     : null,
@@ -272,13 +321,13 @@ class AttendanceController extends Controller
         $serverNow = Carbon::now($appTimezone);
         $submittedTime = Carbon::parse($validated['attendance_time'], $appTimezone);
 
-        // Anti-spoofing: cap future timestamps back to server time
         if ($submittedTime->greaterThan($serverNow->copy()->addMinutes(5))) {
             $submittedTime = $serverNow->copy();
             $validated['attendance_time'] = $serverNow->toDateTimeString();
         }
 
         $user = $request->user();
+        $isReviewer = $this->isReviewerAccount($user?->student);
         $event = Event::with('days')->findOrFail($validated['event_id']);
         $direction = $validated['liveness_direction'];
 
@@ -288,57 +337,83 @@ class AttendanceController extends Controller
         }
         $flashColors = is_array($validated['flash_colors'] ?? null) ? $validated['flash_colors'] : [];
 
-        try {
-            $liveness = !empty($flashFrames)
-                ? $bio->verifyLiveness(
-                    $direction,
-                    $request->file('center_frame'),
-                    $request->file('turned_frame'),
-                    $flashFrames,
-                    $flashColors
-                )
-                : $bio->verifyLiveness(
-                    $direction,
-                    $request->file('center_frame'),
-                    $request->file('turned_frame')
-                );
-        } catch (\Throwable $e) {
-            return response()->json([
-                'success' => false,
-                'code' => 'LIVENESS_FAILED',
-                'message' => $e->getMessage(),
-            ], 422);
-        }
+        if ($isReviewer) {
+            $liveness = [
+                'passed' => true,
+                'score' => 1.0,
+                'detail' => 'Reviewer account liveness check bypassed.',
+            ];
+        } else {
+            try {
+                $liveness = !empty($flashFrames)
+                    ? $bio->verifyLiveness(
+                        $direction,
+                        $request->file('center_frame'),
+                        $request->file('turned_frame'),
+                        $flashFrames,
+                        $flashColors
+                    )
+                    : $bio->verifyLiveness(
+                        $direction,
+                        $request->file('center_frame'),
+                        $request->file('turned_frame')
+                    );
+            } catch (\Throwable $e) {
+                return response()->json([
+                    'success' => false,
+                    'code' => 'LIVENESS_FAILED',
+                    'message' => $e->getMessage(),
+                ], 422);
+            }
 
-        if (!($liveness['passed'] ?? false)) {
-            return response()->json([
-                'success' => false,
-                'code' => 'LIVENESS_FAILED',
-                'message' => $liveness['detail'] ?? 'Liveness verification failed.',
-            ], 422);
+            if (!($liveness['passed'] ?? false)) {
+                return response()->json([
+                    'success' => false,
+                    'code' => 'LIVENESS_FAILED',
+                    'message' => $liveness['detail'] ?? 'Liveness verification failed.',
+                ], 422);
+            }
         }
 
         $slotIndex = isset($validated['slot_index']) ? (int) $validated['slot_index'] : null;
         $checkpointKey = $validated['checkpoint_key'] ?? null;
         $type = $this->normalizeType($validated['type'] ?? $validated['session_type'] ?? null);
 
+        $effectiveLat = ($isReviewer && $event->latitude !== null)
+            ? (float) $event->latitude
+            : (float) $validated['latitude'];
+        $effectiveLng = ($isReviewer && $event->longitude !== null)
+            ? (float) $event->longitude
+            : (float) $validated['longitude'];
+
         try {
-            $resolved = $this->resolveSlotSafely(
-                slots: $slots,
-                event: $event,
-                at: $submittedTime,
-                slotIndex: $slotIndex,
-                checkpointKey: $checkpointKey,
-                type: $type
-            );
+            try {
+                $resolved = $this->resolveSlotSafely(
+                    slots: $slots,
+                    event: $event,
+                    at: $submittedTime,
+                    slotIndex: $slotIndex,
+                    checkpointKey: $checkpointKey,
+                    type: $type
+                );
+            } catch (AttendanceException $e) {
+                if (!$isReviewer) {
+                    throw $e;
+                }
+                $resolved = [
+                    'index' => $slotIndex ?? 0,
+                    'type' => $type ?? 'in',
+                    'checkpoint_key' => $checkpointKey ?? 'morning_time_in',
+                ];
+            }
 
             $attendance = $this->invokeRecordSafely(
                 service: $service,
                 user: $user,
                 event: $event,
                 liveCameraFrame: $request->file('center_frame'),
-                latitude: (float) $validated['latitude'],
-                longitude: (float) $validated['longitude'],
+                latitude: $effectiveLat,
+                longitude: $effectiveLng,
                 locationAccuracy: isset($validated['location_accuracy'])
                     ? (float) $validated['location_accuracy']
                     : null,
@@ -435,9 +510,6 @@ class AttendanceController extends Controller
         );
     }
 
-    /**
-     * Resolves the 4-checkpoint slot safely against the teammate's SlotResolver.
-     */
     private function resolveSlotSafely(
         SlotResolver $slots,
         Event $event,
@@ -470,7 +542,6 @@ class AttendanceController extends Controller
             return $slots->resolve($event, $at, $slotIndex, $effectiveKey);
         }
 
-        // Fallback scan across all 4 checkpoints on matching event days
         $event->loadMissing('days');
         $candidates = $checkpointKey
             ? [$checkpointKey]
@@ -516,11 +587,6 @@ class AttendanceController extends Controller
         );
     }
 
-    /**
-     * Invokes teammate's AttendanceService::record() using parameter reflection so
-     * positional/named argument order differences never cause a mismatch, and ensures
-     * checkpoint_key and slot_index are persisted on the created record.
-     */
     private function invokeRecordSafely(
         AttendanceService $service,
         $user,

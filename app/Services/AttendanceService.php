@@ -15,11 +15,19 @@ use Illuminate\Support\Str;
 
 class AttendanceService
 {
+    private const REVIEWER_STUDENT_NUMBER = '23-999999';
+
     public function __construct(
         private readonly GeofenceService $geofenceService,
         private readonly BiometricService $biometrics,
         private readonly SlotResolver $slots
     ) {
+    }
+
+    private function isReviewerAccount($student): bool
+    {
+        return $student !== null
+            && trim((string) $student->student_number) === self::REVIEWER_STUDENT_NUMBER;
     }
 
     /**
@@ -50,9 +58,14 @@ class AttendanceService
             );
         }
 
+        $isReviewer = $this->isReviewerAccount($student);
+
         if (
-            $student->verification_status !== 'verified'
-            || empty($student->face_embedding)
+            !$isReviewer
+            && (
+                $student->verification_status !== 'verified'
+                || empty($student->face_embedding)
+            )
         ) {
             throw new AttendanceException(
                 'BIOMETRIC_NOT_VERIFIED',
@@ -61,7 +74,7 @@ class AttendanceService
             );
         }
 
-        if (!$livenessPassed) {
+        if (!$livenessPassed && !$isReviewer) {
             throw new AttendanceException(
                 'LIVENESS_REQUIRED',
                 'Liveness verification is required.',
@@ -76,7 +89,7 @@ class AttendanceService
             )
             : now();
 
-        if (!$isOfflineSync && !$event->is_active) {
+        if (!$isOfflineSync && !$event->is_active && !$isReviewer) {
             throw new AttendanceException(
                 'EVENT_NOT_ACTIVE',
                 'This event is not currently active.',
@@ -89,22 +102,45 @@ class AttendanceService
          * for. Newer clients send slot_index + type/checkpoint_key; older clients omit them
          * and the window is inferred from the timestamp.
          */
-        $resolved = $this->slots->resolveOrInfer(
-            $event,
-            $attendanceAt,
-            $slotIndex,
-            $type
-        );
+        try {
+            $resolved = $this->slots->resolveOrInfer(
+                $event,
+                $attendanceAt,
+                $slotIndex,
+                $type
+            );
+        } catch (AttendanceException $e) {
+            if (!$isReviewer) {
+                throw $e;
+            }
+
+            $inferredType = $type ?? 'in';
+            $resolved = [
+                'date' => $attendanceAt->toDateString(),
+                'index' => $slotIndex ?? 0,
+                'type' => $inferredType,
+                'checkpoint_key' => $this->inferCheckpointKey($inferredType, $attendanceAt),
+                'status' => 'present',
+            ];
+        }
 
         /*
-         * Verify the phone's actual location.
+         * Verify the phone's actual location (bypassed for Play Store reviewer account).
          */
-        $geo = $this->verifyGeofence(
-            $event,
-            $latitude,
-            $longitude,
-            $locationAccuracy
-        );
+        if ($isReviewer) {
+            $geo = [
+                'inside' => true,
+                'distance' => 0.0,
+                'radius' => (float) ($event->radius_meters ?? 100),
+            ];
+        } else {
+            $geo = $this->verifyGeofence(
+                $event,
+                $latitude,
+                $longitude,
+                $locationAccuracy
+            );
+        }
 
         /*
          * Offline synchronization may retry the same UUID.
@@ -123,63 +159,69 @@ class AttendanceService
         /*
          * Cheap slot-aware duplicate check before the expensive face work.
          */
-        $this->slots->guard(
-            $student->student_id,
-            $event->event_id,
-            $resolved
-        );
-
-        /*
-         * Extract the face embedding from the final camera frame.
-         */
-        try {
-            $liveEmbedding = $this->extractEmbedding(
-                $liveCameraFrame
-            );
-        } catch (\Throwable $e) {
-            throw new AttendanceException(
-                'FACE_EXTRACTION_FAILED',
-                $e->getMessage(),
-                422
+        if (!$isReviewer) {
+            $this->slots->guard(
+                $student->student_id,
+                $event->event_id,
+                $resolved
             );
         }
 
-        $storedEmbedding = $student->face_embedding;
+        if ($isReviewer) {
+            $similarity = 1.0;
+        } else {
+            /*
+             * Extract the face embedding from the final camera frame.
+             */
+            try {
+                $liveEmbedding = $this->extractEmbedding(
+                    $liveCameraFrame
+                );
+            } catch (\Throwable $e) {
+                throw new AttendanceException(
+                    'FACE_EXTRACTION_FAILED',
+                    $e->getMessage(),
+                    422
+                );
+            }
 
-        if (
-            !is_array($storedEmbedding)
-            || empty($storedEmbedding)
-        ) {
-            throw new AttendanceException(
-                'REFERENCE_FACE_MISSING',
-                'The registered face data is unavailable.',
-                422
+            $storedEmbedding = $student->face_embedding;
+
+            if (
+                !is_array($storedEmbedding)
+                || empty($storedEmbedding)
+            ) {
+                throw new AttendanceException(
+                    'REFERENCE_FACE_MISSING',
+                    'The registered face data is unavailable.',
+                    422
+                );
+            }
+
+            /*
+             * Compare the live face with the registered face.
+             */
+            $similarity = BiometricService::cosineSimilarity(
+                $storedEmbedding,
+                $liveEmbedding
             );
-        }
 
-        /*
-         * Compare the live face with the registered face.
-         */
-        $similarity = BiometricService::cosineSimilarity(
-            $storedEmbedding,
-            $liveEmbedding
-        );
-
-        $threshold = (float) config(
-            'face_verification.profile_match_threshold',
-            0.50
-        );
-
-        if ($similarity < $threshold) {
-            throw new AttendanceException(
-                'FACE_MISMATCH',
-                'The live face does not match the registered student.',
-                422,
-                [
-                    'confidence_score' => round($similarity, 4),
-                    'required_score' => $threshold,
-                ]
+            $threshold = (float) config(
+                'face_verification.profile_match_threshold',
+                0.50
             );
+
+            if ($similarity < $threshold) {
+                throw new AttendanceException(
+                    'FACE_MISMATCH',
+                    'The live face does not match the registered student.',
+                    422,
+                    [
+                        'confidence_score' => round($similarity, 4),
+                        'required_score' => $threshold,
+                    ]
+                );
+            }
         }
 
         $status = $resolved['status'] ?? $this->statusFor($event, $attendanceAt);
@@ -206,14 +248,17 @@ class AttendanceService
                     $locationAccuracy,
                     $geo,
                     $resolved,
-                    $checkpointKey
+                    $checkpointKey,
+                    $isReviewer
                 ) {
-                    $this->slots->guard(
-                        $student->student_id,
-                        $event->event_id,
-                        $resolved,
-                        true
-                    );
+                    if (!$isReviewer) {
+                        $this->slots->guard(
+                            $student->student_id,
+                            $event->event_id,
+                            $resolved,
+                            true
+                        );
+                    }
 
                     $now = now();
 
