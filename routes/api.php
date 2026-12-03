@@ -44,6 +44,11 @@ Route::prefix('v1')->group(function () {
             [AuthController::class, 'logout']
         );
 
+        Route::post(
+            '/account/delete',
+            [AuthController::class, 'deleteAccount']
+        )->middleware('throttle:5,1');
+
         /*
          * Registration
          */

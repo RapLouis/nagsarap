@@ -30,8 +30,22 @@ class SanctionController extends Controller
             }
         }
 
+        // Purge any retroactive sanctions from events before this student registered
+        if ($student->created_at) {
+            Sanction::where('student_id', $student->student_id)
+                ->whereNotNull('event_date')
+                ->whereDate('event_date', '<', $student->created_at->toDateString())
+                ->delete();
+        }
+
         $sanctions = Sanction::with('event')
             ->where('student_id', $student->student_id)
+            ->when($student->created_at, function ($query) use ($student) {
+                $query->where(function ($q) use ($student) {
+                    $q->whereNull('event_date')
+                      ->orWhereDate('event_date', '>=', $student->created_at->toDateString());
+                });
+            })
             ->orderByDesc('event_date')
             ->orderBy('slot_index')
             ->get();

@@ -7,6 +7,8 @@ use App\Http\Requests\UpdateStudentRequest;
 use App\Models\Student;
 use Illuminate\Http\Request;
 use Illuminate\Http\RedirectResponse;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
 use Inertia\Inertia;
 use Inertia\Response;
 
@@ -127,13 +129,22 @@ class StudentManagementController extends Controller
 
     public function destroy(Student $student): RedirectResponse
     {
-        // Delete the associated user account if the relationship exists
-        if ($student->user) {
-            $student->user->delete();
-        }
+        $photoPath = $student->face_photo_path;
 
-        // Delete the student profile record
-        $student->delete();
+        DB::transaction(function () use ($student) {
+            if ($student->user) {
+                $student->user->tokens()->delete();
+                $student->user->delete();
+            }
+
+            if ($student->exists) {
+                $student->delete();
+            }
+        });
+
+        if ($photoPath && Storage::disk('private')->exists($photoPath)) {
+            Storage::disk('private')->delete($photoPath);
+        }
 
         return back()->with('message', 'Student and user account deleted successfully.');
     }

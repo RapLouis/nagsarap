@@ -391,6 +391,16 @@ class OfflineStorageService {
     return deletePendingByUuid(record.uuid);
   }
 
+  Future<void> clearAll() async {
+    try {
+      final documents = await getApplicationDocumentsDirectory();
+      final root = Directory('${documents.path}/$_rootFolderName');
+      if (await root.exists()) {
+        await root.delete(recursive: true);
+      }
+    } catch (_) {}
+  }
+
   String _generateUuidV4() {
     final random = Random.secure();
     final bytes = List<int>.generate(16, (_) => random.nextInt(256));

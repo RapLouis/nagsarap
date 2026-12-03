@@ -5,6 +5,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import '../core/api_endpoints.dart';
 import 'api_service.dart';
+import 'offline_storage_service.dart';
 
 class AuthResult {
   final bool success;
@@ -42,10 +43,6 @@ class AuthService {
 
   // ===========================================================================
   // LOGIN
-  //
-  // Online: Authenticates with Laravel backend and caches student profile.
-  // Offline: Falls back gracefully to verified cached offline session if network
-  // is unavailable and prior login exists.
   // ===========================================================================
 
   Future<AuthResult> login({
@@ -112,7 +109,6 @@ class AuthService {
         offline: false,
       );
     } on DioException catch (e) {
-      // If server or network is unreachable, fallback to verified offline cache
       if (e.response == null) {
         final offlineSession = await restoreOfflineSession();
         if (offlineSession.success) {
@@ -154,12 +150,6 @@ class AuthService {
 
   // ===========================================================================
   // CURRENT USER / SESSION RESTORE
-  //
-  // ONLINE:
-  // saved token -> Laravel /me -> refresh secure cache
-  //
-  // OFFLINE:
-  // saved token -> Laravel unreachable -> restore last server-verified identity
   // ===========================================================================
 
   Future<AuthResult> me() async {
@@ -211,7 +201,6 @@ class AuthService {
       final user = parsed.$1;
       final student = parsed.$2;
 
-      // Refresh last known server-verified identity.
       await _saveOfflineSession(user: user, student: student);
 
       return AuthResult(
@@ -248,6 +237,76 @@ class AuthService {
       return const AuthResult(
         success: false,
         message: 'Unable to restore your login session.',
+      );
+    }
+  }
+
+  // ===========================================================================
+  // DELETE ACCOUNT
+  // ===========================================================================
+
+  Future<AuthResult> deleteAccount({required String password}) async {
+    try {
+      final response = await _api.dio.post(
+        '/api/v1/account/delete',
+        data: {'password': password},
+        options: Options(
+          sendTimeout: const Duration(seconds: 15),
+          receiveTimeout: const Duration(seconds: 15),
+        ),
+      );
+
+      final root = _asMap(response.data);
+
+      if (response.statusCode == 200 && root?['success'] == true) {
+        await _clearLocalSession();
+        await OfflineStorageService.instance.clearAll();
+
+        return AuthResult(
+          success: true,
+          message:
+              root?['message']?.toString() ??
+              'Your account has been permanently deleted.',
+        );
+      }
+
+      if (root != null) {
+        if (root['errors'] is Map) {
+          final errors = Map<String, dynamic>.from(root['errors'] as Map);
+          if (errors.isNotEmpty) {
+            final first = errors.values.first;
+            final msg = (first is List && first.isNotEmpty)
+                ? first.first.toString()
+                : first.toString();
+            return AuthResult(success: false, message: msg);
+          }
+        }
+
+        if (root['message'] != null &&
+            root['message'].toString().trim().isNotEmpty) {
+          return AuthResult(
+            success: false,
+            message: root['message'].toString(),
+          );
+        }
+      }
+
+      return const AuthResult(
+        success: false,
+        message: 'Unable to delete account. Please verify your password.',
+      );
+    } on DioException catch (e) {
+      if (e.response == null) {
+        return const AuthResult(
+          success: false,
+          message: 'Internet connection is required to delete your account.',
+        );
+      }
+      return AuthResult(success: false, message: _extractErrorMessage(e));
+    } catch (_) {
+      return const AuthResult(
+        success: false,
+        message: 'Unable to delete account. Please try again.',
       );
     }
   }
