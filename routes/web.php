@@ -36,8 +36,10 @@ use Inertia\Inertia;
 
 Route::inertia('/', 'welcome')->name('home');
 
-// Public Privacy Policy Route (Required for Google Play Store)
+// Public Privacy Policy & Account Deletion Routes (Required for Google Play Store)
 Route::view('/privacy-policy', 'privacy-policy')->name('privacy-policy');
+
+Route::view('/delete-account', 'delete-account')->name('delete-account');
 
 // =========================================================================
 // GUEST REGISTRATION ROUTES
