@@ -14,6 +14,7 @@ class NotificationController extends Controller
         $user = $request->user();
         $student = $user?->student;
         $studentId = $student?->student_id ?? $user?->student_id;
+        $registeredAt = $user?->created_at ?? $student?->created_at;
 
         if (!$studentId) {
             return response()->json([
@@ -25,8 +26,8 @@ class NotificationController extends Controller
         }
 
         $items = StudentNotification::where('student_id', $studentId)
-            ->when($student?->created_at, function ($query) use ($student) {
-                $query->where('created_at', '>=', $student->created_at);
+            ->when($registeredAt, function ($query) use ($registeredAt) {
+                $query->where('created_at', '>=', $registeredAt);
             })
             ->latest()
             ->get();
@@ -44,11 +45,12 @@ class NotificationController extends Controller
         $user = $request->user();
         $student = $user?->student;
         $studentId = $student?->student_id ?? $user?->student_id;
+        $registeredAt = $user?->created_at ?? $student?->created_at;
 
         $notification = StudentNotification::where('notification_id', $notificationId)
             ->where('student_id', $studentId)
-            ->when($student?->created_at, function ($query) use ($student) {
-                $query->where('created_at', '>=', $student->created_at);
+            ->when($registeredAt, function ($query) use ($registeredAt) {
+                $query->where('created_at', '>=', $registeredAt);
             })
             ->firstOrFail();
 
@@ -69,11 +71,12 @@ class NotificationController extends Controller
         $user = $request->user();
         $student = $user?->student;
         $studentId = $student?->student_id ?? $user?->student_id;
+        $registeredAt = $user?->created_at ?? $student?->created_at;
 
         if ($studentId) {
             StudentNotification::where('student_id', $studentId)
-                ->when($student?->created_at, function ($query) use ($student) {
-                    $query->where('created_at', '>=', $student->created_at);
+                ->when($registeredAt, function ($query) use ($registeredAt) {
+                    $query->where('created_at', '>=', $registeredAt);
                 })
                 ->where('is_read', false)
                 ->update([

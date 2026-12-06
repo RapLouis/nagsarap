@@ -22,7 +22,7 @@ class SanctionController extends Controller
             ], 404);
         }
 
-        // Safely trigger teammate's SanctionSyncService if available
+        // Safely trigger SanctionSyncService if available
         if (class_exists(\App\Services\SanctionSyncService::class)) {
             $syncService = app(\App\Services\SanctionSyncService::class);
             if (method_exists($syncService, 'syncForStudent')) {
@@ -30,20 +30,39 @@ class SanctionController extends Controller
             }
         }
 
-        // Purge any retroactive sanctions from events before this student registered
-        if ($student->created_at) {
+        // Prioritize user account creation timestamp over pre-populated student rows
+        $registeredAt = $user?->created_at ?? $student->created_at;
+
+        // Purge any retroactive sanctions from events before this account registered
+        if ($registeredAt) {
             Sanction::where('student_id', $student->student_id)
-                ->whereNotNull('event_date')
-                ->whereDate('event_date', '<', $student->created_at->toDateString())
+                ->where(function ($query) use ($registeredAt) {
+                    $query->where(function ($q) use ($registeredAt) {
+                        $q->whereNotNull('event_date')
+                          ->where(function ($dateQ) use ($registeredAt) {
+                              $dateQ->whereDate('event_date', '<', $registeredAt->toDateString())
+                                    ->orWhere('event_date', '<', $registeredAt);
+                          });
+                    })->orWhere(function ($q) use ($registeredAt) {
+                        $q->whereNull('event_date')
+                          ->where('created_at', '<', $registeredAt);
+                    });
+                })
                 ->delete();
         }
 
         $sanctions = Sanction::with('event')
             ->where('student_id', $student->student_id)
-            ->when($student->created_at, function ($query) use ($student) {
-                $query->where(function ($q) use ($student) {
-                    $q->whereNull('event_date')
-                      ->orWhereDate('event_date', '>=', $student->created_at->toDateString());
+            ->when($registeredAt, function ($query) use ($registeredAt) {
+                $query->where(function ($q) use ($registeredAt) {
+                    $q->where(function ($sub) use ($registeredAt) {
+                        $sub->whereNotNull('event_date')
+                            ->whereDate('event_date', '>=', $registeredAt->toDateString())
+                            ->where('event_date', '>=', $registeredAt->copy()->startOfDay());
+                    })->orWhere(function ($sub) use ($registeredAt) {
+                        $sub->whereNull('event_date')
+                            ->where('created_at', '>=', $registeredAt);
+                    });
                 });
             })
             ->orderByDesc('event_date')
