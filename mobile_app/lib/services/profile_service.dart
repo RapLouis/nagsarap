@@ -1,3 +1,6 @@
+
+import 'dart:typed_data';
+
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 
@@ -23,10 +26,15 @@ class ProfileService {
 
   final ApiService _api = ApiService.instance;
 
+  // Shared in-memory profile photo cache.
+  static Uint8List? _cachedProfilePhoto;
+  static Future<Uint8List?>? _photoRequest;
+
+  Uint8List? get cachedProfilePhoto => _cachedProfilePhoto;
+
   Future<ProfileResult> getProfile() async {
     try {
       final response = await _api.dio.get('/api/v1/me');
-
       final raw = response.data;
 
       if (raw is! Map) {
@@ -42,26 +50,24 @@ class ProfileService {
       if (body['success'] == false) {
         return ProfileResult(
           success: false,
-          message: body['message']?.toString() ?? 'Unable to load profile.',
+          message: body['message']?.toString() ??
+              'Unable to load profile.',
           profile: null,
         );
       }
 
       final dynamic rawData = body['data'];
 
-      Map<String, dynamic> data;
-
-      if (rawData is Map) {
-        data = Map<String, dynamic>.from(rawData);
-      } else {
-        data = body;
-      }
+      final Map<String, dynamic> data = rawData is Map
+          ? Map<String, dynamic>.from(rawData)
+          : body;
 
       final profile = StudentProfile.fromJson(data);
 
       return ProfileResult(
         success: true,
-        message: body['message']?.toString() ?? 'Profile loaded successfully.',
+        message: body['message']?.toString() ??
+            'Profile loaded successfully.',
         profile: profile,
       );
     } on DioException catch (e) {
@@ -81,7 +87,32 @@ class ProfileService {
     }
   }
 
-  Future<Uint8List?> getProfilePhoto() async {
+  Future<Uint8List?> getProfilePhoto({
+    bool forceRefresh = false,
+  }) {
+    // Reuse the existing image without another server request.
+    if (!forceRefresh && _cachedProfilePhoto != null) {
+      return Future.value(_cachedProfilePhoto);
+    }
+
+    // Prevent multiple simultaneous downloads.
+    if (!forceRefresh && _photoRequest != null) {
+      return _photoRequest!;
+    }
+
+    late final Future<Uint8List?> request;
+
+    request = _fetchProfilePhoto().whenComplete(() {
+      if (identical(_photoRequest, request)) {
+        _photoRequest = null;
+      }
+    });
+
+    _photoRequest = request;
+    return request;
+  }
+
+  Future<Uint8List?> _fetchProfilePhoto() async {
     try {
       final response = await _api.dio.get<List<int>>(
         '/api/v1/me/photo',
@@ -89,13 +120,24 @@ class ProfileService {
       );
 
       if (response.statusCode == 200 && response.data != null) {
-        return Uint8List.fromList(response.data!);
+        final photo = Uint8List.fromList(response.data!);
+
+        _cachedProfilePhoto = photo;
+
+        return photo;
       }
     } catch (e) {
       debugPrint('PROFILE PHOTO ERROR: $e');
     }
 
-    return null;
+    // Keep the previous cached photo if refreshing fails.
+    return _cachedProfilePhoto;
+  }
+
+  // Call this when the user logs out or changes accounts.
+  void clearProfilePhotoCache() {
+    _cachedProfilePhoto = null;
+    _photoRequest = null;
   }
 
   String _errorMessage(DioException exception) {
@@ -109,7 +151,6 @@ class ProfileService {
 
     if (raw is Map) {
       final body = Map<String, dynamic>.from(raw);
-
       final message = body['message']?.toString();
 
       if (message != null && message.trim().isNotEmpty) {

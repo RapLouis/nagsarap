@@ -1,18 +1,224 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:camera/camera.dart';
 import 'package:file_selector/file_selector.dart' as fs;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
 import 'package:image/image.dart' as img;
+import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import '../../core/app_colors.dart';
 import '../../services/registration_service.dart';
 import '../../widgets/app_dialog.dart';
 import 'registration_face_verification_screen.dart';
+
+// ============================================================================
+// AUTOMATIC STUDENT NUMBER FORMATTER (XX-XXXXXX)
+// ============================================================================
+
+class StudentNumberInputFormatter extends TextInputFormatter {
+  @override
+  TextEditingValue formatEditUpdate(
+    TextEditingValue oldValue,
+    TextEditingValue newValue,
+  ) {
+    final digitsOnly = newValue.text.replaceAll(RegExp(r'\D'), '');
+    final clamped =
+        digitsOnly.length > 8 ? digitsOnly.substring(0, 8) : digitsOnly;
+
+    final isDeleting = newValue.text.length < oldValue.text.length;
+
+    String formatted;
+    if (clamped.length < 2) {
+      formatted = clamped;
+    } else if (clamped.length == 2) {
+      formatted = isDeleting ? clamped : '$clamped-';
+    } else {
+      formatted = '${clamped.substring(0, 2)}-${clamped.substring(2)}';
+    }
+
+    final rawCursor = newValue.selection.end.clamp(0, newValue.text.length);
+    final digitsBeforeCursor = newValue.text
+        .substring(0, rawCursor)
+        .replaceAll(RegExp(r'\D'), '')
+        .length
+        .clamp(0, clamped.length);
+
+    int newCursorOffset;
+    if (digitsBeforeCursor < 2) {
+      newCursorOffset = digitsBeforeCursor;
+    } else if (digitsBeforeCursor == 2) {
+      newCursorOffset = formatted.length >= 3 ? 3 : 2;
+    } else {
+      newCursorOffset = digitsBeforeCursor + 1;
+    }
+
+    return TextEditingValue(
+      text: formatted,
+      selection: TextSelection.collapsed(
+        offset: newCursorOffset.clamp(0, formatted.length),
+      ),
+    );
+  }
+}
+
+// ============================================================================
+// 10-MINUTE REGISTRATION DRAFT CACHE (TAB SWITCH & APP BACKGROUND SAFE)
+// ============================================================================
+
+class RegistrationDraftData {
+  final String studentNumber;
+  final String surname;
+  final String firstName;
+  final String middleName;
+  final String extension;
+  final String email;
+  final String? profilePhotoPath;
+  final bool facePhotoValid;
+  final String? photoValidationMessage;
+  final String? form5Path;
+  final String? form5Name;
+  final DateTime savedAt;
+
+  const RegistrationDraftData({
+    required this.studentNumber,
+    required this.surname,
+    required this.firstName,
+    required this.middleName,
+    required this.extension,
+    required this.email,
+    this.profilePhotoPath,
+    this.facePhotoValid = false,
+    this.photoValidationMessage,
+    this.form5Path,
+    this.form5Name,
+    required this.savedAt,
+  });
+
+  bool get isEmpty =>
+      studentNumber.trim().isEmpty &&
+      surname.trim().isEmpty &&
+      firstName.trim().isEmpty &&
+      middleName.trim().isEmpty &&
+      extension.trim().isEmpty &&
+      email.trim().isEmpty &&
+      profilePhotoPath == null &&
+      form5Path == null;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'student_number': studentNumber,
+        'surname': surname,
+        'first_name': firstName,
+        'middle_name': middleName,
+        'extension': extension,
+        'email': email,
+        'profile_photo_path': profilePhotoPath,
+        'face_photo_valid': facePhotoValid,
+        'photo_validation_message': photoValidationMessage,
+        'form5_path': form5Path,
+        'form5_name': form5Name,
+        'saved_at': savedAt.toUtc().toIso8601String(),
+      };
+
+  factory RegistrationDraftData.fromJson(Map<String, dynamic> json) {
+    return RegistrationDraftData(
+      studentNumber: json['student_number']?.toString() ?? '',
+      surname: json['surname']?.toString() ?? '',
+      firstName: json['first_name']?.toString() ?? '',
+      middleName: json['middle_name']?.toString() ?? '',
+      extension: json['extension']?.toString() ?? '',
+      email: json['email']?.toString() ?? '',
+      profilePhotoPath: json['profile_photo_path']?.toString(),
+      facePhotoValid: json['face_photo_valid'] == true,
+      photoValidationMessage: json['photo_validation_message']?.toString(),
+      form5Path: json['form5_path']?.toString(),
+      form5Name: json['form5_name']?.toString(),
+      savedAt: DateTime.tryParse(json['saved_at']?.toString() ?? '') ??
+          DateTime.now().toUtc(),
+    );
+  }
+}
+
+class RegistrationDraftCache {
+  RegistrationDraftCache._();
+
+  static final RegistrationDraftCache instance = RegistrationDraftCache._();
+
+  static const Duration ttl = Duration(minutes: 10);
+  static const String _fileName = 'ccis_register_draft.json';
+
+  RegistrationDraftData? _memoryDraft;
+
+  Future<File> _draftFile() async {
+    final dir = await getTemporaryDirectory();
+    return File('${dir.path}/$_fileName');
+  }
+
+  Future<void> save(RegistrationDraftData draft) async {
+    if (draft.isEmpty) {
+      await clear();
+      return;
+    }
+
+    _memoryDraft = draft;
+    try {
+      final file = await _draftFile();
+      await file.writeAsString(jsonEncode(draft.toJson()), flush: true);
+    } catch (_) {}
+  }
+
+  Future<RegistrationDraftData?> load() async {
+    final now = DateTime.now().toUtc();
+
+    if (_memoryDraft != null) {
+      if (now.difference(_memoryDraft!.savedAt) <= ttl) {
+        return _memoryDraft;
+      }
+      await clear();
+      return null;
+    }
+
+    try {
+      final file = await _draftFile();
+      if (!await file.exists()) return null;
+
+      final raw = await file.readAsString();
+      if (raw.trim().isEmpty) return null;
+
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return null;
+
+      final draft = RegistrationDraftData.fromJson(
+        Map<String, dynamic>.from(decoded),
+      );
+
+      if (now.difference(draft.savedAt) > ttl) {
+        await clear();
+        return null;
+      }
+
+      _memoryDraft = draft;
+      return draft;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> clear() async {
+    _memoryDraft = null;
+    try {
+      final file = await _draftFile();
+      if (await file.exists()) {
+        await file.delete();
+      }
+    } catch (_) {}
+  }
+}
 
 class RegisterTab extends StatefulWidget {
   const RegisterTab({super.key});
@@ -21,11 +227,7 @@ class RegisterTab extends StatefulWidget {
   State<RegisterTab> createState() => _RegisterTabState();
 }
 
-class _RegisterTabState extends State<RegisterTab> {
-  // --------------------------------------------------------------------------
-  // CONTROLLERS
-  // --------------------------------------------------------------------------
-
+class _RegisterTabState extends State<RegisterTab> with WidgetsBindingObserver {
   final studentNumberController = TextEditingController();
   final surnameController = TextEditingController();
   final firstNameController = TextEditingController();
@@ -35,16 +237,9 @@ class _RegisterTabState extends State<RegisterTab> {
   final passwordController = TextEditingController();
   final confirmPasswordController = TextEditingController();
 
-  // --------------------------------------------------------------------------
-  // FILES
-  // --------------------------------------------------------------------------
-
   XFile? profilePhoto;
   XFile? form5;
-
-  // --------------------------------------------------------------------------
-  // STATE
-  // --------------------------------------------------------------------------
+  String? _cachedForm5DisplayName;
 
   bool hidePassword = true;
   bool hideConfirmPassword = true;
@@ -54,13 +249,95 @@ class _RegisterTabState extends State<RegisterTab> {
   bool registering = false;
 
   String? photoValidationMessage;
+  Timer? _draftDebounce;
 
-  // --------------------------------------------------------------------------
-  // DISPOSE
-  // --------------------------------------------------------------------------
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _restoreDraft();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused) {
+      _persistDraftNow();
+    }
+  }
+
+  Future<void> _restoreDraft() async {
+    final draft = await RegistrationDraftCache.instance.load();
+    if (draft == null || !mounted) return;
+
+    studentNumberController.text = draft.studentNumber;
+    surnameController.text = draft.surname;
+    firstNameController.text = draft.firstName;
+    middleNameController.text = draft.middleName;
+    extensionController.text = draft.extension;
+    emailController.text = draft.email;
+
+    XFile? restoredPhoto;
+    bool restoredPhotoValid = false;
+    String? restoredPhotoMessage;
+
+    if (draft.profilePhotoPath != null &&
+        draft.profilePhotoPath!.isNotEmpty &&
+        File(draft.profilePhotoPath!).existsSync()) {
+      restoredPhoto = XFile(draft.profilePhotoPath!);
+      restoredPhotoValid = draft.facePhotoValid;
+      restoredPhotoMessage = draft.photoValidationMessage;
+    }
+
+    XFile? restoredForm5;
+    String? restoredForm5Name;
+    if (draft.form5Path != null &&
+        draft.form5Path!.isNotEmpty &&
+        File(draft.form5Path!).existsSync()) {
+      restoredForm5 = XFile(draft.form5Path!, name: draft.form5Name);
+      restoredForm5Name = draft.form5Name;
+    }
+
+    setState(() {
+      profilePhoto = restoredPhoto;
+      facePhotoValid = restoredPhotoValid;
+      photoValidationMessage = restoredPhotoMessage;
+      form5 = restoredForm5;
+      _cachedForm5DisplayName = restoredForm5Name;
+    });
+  }
+
+  void _scheduleDraftSave() {
+    _draftDebounce?.cancel();
+    _draftDebounce = Timer(const Duration(milliseconds: 350), _persistDraftNow);
+  }
+
+  Future<void> _persistDraftNow() async {
+    _draftDebounce?.cancel();
+    await RegistrationDraftCache.instance.save(
+      RegistrationDraftData(
+        studentNumber: studentNumberController.text,
+        surname: surnameController.text,
+        firstName: firstNameController.text,
+        middleName: middleNameController.text,
+        extension: extensionController.text,
+        email: emailController.text,
+        profilePhotoPath: profilePhoto?.path,
+        facePhotoValid: facePhotoValid,
+        photoValidationMessage: photoValidationMessage,
+        form5Path: form5?.path,
+        form5Name: _cachedForm5DisplayName ?? form5?.name,
+        savedAt: DateTime.now().toUtc(),
+      ),
+    );
+  }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _draftDebounce?.cancel();
+    unawaited(_persistDraftNow());
+
     studentNumberController.dispose();
     surnameController.dispose();
     firstNameController.dispose();
@@ -73,16 +350,11 @@ class _RegisterTabState extends State<RegisterTab> {
     super.dispose();
   }
 
-  // --------------------------------------------------------------------------
-  // INSTRUCTION -> CAMERA PERMISSION -> CAMERA CAPTURE
-  // --------------------------------------------------------------------------
-
   Future<void> pickProfilePhoto() async {
     if (validatingPhoto || registering) {
       return;
     }
 
-    // 1. Show Instructions Modal first
     final bool? proceed = await showDialog<bool>(
       context: context,
       barrierDismissible: false,
@@ -208,7 +480,6 @@ class _RegisterTabState extends State<RegisterTab> {
 
     if (proceed != true || !mounted) return;
 
-    // 2. Request Camera Permission
     final cameraStatus = await Permission.camera.request();
     if (!mounted) return;
 
@@ -221,7 +492,6 @@ class _RegisterTabState extends State<RegisterTab> {
       return;
     }
 
-    // 3. Open Camera Screen
     try {
       final XFile? image = await Navigator.of(context).push<XFile>(
         MaterialPageRoute(
@@ -251,6 +521,7 @@ class _RegisterTabState extends State<RegisterTab> {
           facePhotoValid = true;
           photoValidationMessage = result.message;
         });
+        await _persistDraftNow();
         return;
       }
 
@@ -258,6 +529,9 @@ class _RegisterTabState extends State<RegisterTab> {
         facePhotoValid = false;
         photoValidationMessage = result.message;
       });
+      await _persistDraftNow();
+
+      if (!mounted) return;
 
       await showDialog<void>(
         context: context,
@@ -303,11 +577,8 @@ class _RegisterTabState extends State<RegisterTab> {
       facePhotoValid = false;
       photoValidationMessage = null;
     });
+    _scheduleDraftSave();
   }
-
-  // --------------------------------------------------------------------------
-  // FORM 5 SELECTION
-  // --------------------------------------------------------------------------
 
   Future<void> pickForm5() async {
     if (registering) return;
@@ -343,11 +614,18 @@ class _RegisterTabState extends State<RegisterTab> {
         return;
       }
 
+      final tempDir = await getTemporaryDirectory();
+      final cachedPath =
+          '${tempDir.path}/cached_form5_${DateTime.now().millisecondsSinceEpoch}.pdf';
+      await File(selectedFile.path).copy(cachedPath);
+
       if (!mounted) return;
 
       setState(() {
-        form5 = selectedFile;
+        form5 = XFile(cachedPath, name: selectedFile.name);
+        _cachedForm5DisplayName = selectedFile.name;
       });
+      await _persistDraftNow();
     } catch (e) {
       debugPrint('Form 5 error: $e');
       await showSimpleError(
@@ -361,31 +639,9 @@ class _RegisterTabState extends State<RegisterTab> {
     if (registering) return;
     setState(() {
       form5 = null;
+      _cachedForm5DisplayName = null;
     });
-  }
-
-  // --------------------------------------------------------------------------
-  // FORMATTER & VALIDATIONS
-  // --------------------------------------------------------------------------
-
-  void formatStudentNumber(String value) {
-    var sanitized = value.replaceAll(RegExp(r'[^0-9-]'), '');
-
-    if (sanitized.length > 9) {
-      sanitized = sanitized.substring(0, 9);
-    }
-
-    if (studentNumberController.text != sanitized) {
-      final offset = studentNumberController.selection.baseOffset;
-      final clampedOffset =
-          offset < 0 ? sanitized.length : offset.clamp(0, sanitized.length);
-
-      studentNumberController.value = TextEditingValue(
-        text: sanitized,
-        selection: TextSelection.collapsed(offset: clampedOffset),
-      );
-    }
-    setState(() {});
+    _scheduleDraftSave();
   }
 
   bool get hasMinimumLength => passwordController.text.length >= 12;
@@ -415,10 +671,6 @@ class _RegisterTabState extends State<RegisterTab> {
       form5 != null &&
       !validatingPhoto &&
       !registering;
-
-  // --------------------------------------------------------------------------
-  // SUBMIT REGISTRATION
-  // --------------------------------------------------------------------------
 
   Future<void> submitRegistration() async {
     if (!canRegister || registering) return;
@@ -456,6 +708,9 @@ class _RegisterTabState extends State<RegisterTab> {
         );
         return;
       }
+
+      await RegistrationDraftCache.instance.clear();
+      if (!mounted) return;
 
       final studentName =
           '${firstNameController.text.trim()} ${surnameController.text.trim()}';
@@ -503,10 +758,6 @@ class _RegisterTabState extends State<RegisterTab> {
     );
   }
 
-  // --------------------------------------------------------------------------
-  // UI BUILDERS
-  // --------------------------------------------------------------------------
-
   Widget _buildRoundedInputField({
     required String label,
     required String hint,
@@ -514,6 +765,7 @@ class _RegisterTabState extends State<RegisterTab> {
     bool isRequired = false,
     TextInputType keyboardType = TextInputType.text,
     TextInputAction textInputAction = TextInputAction.next,
+    List<TextInputFormatter>? inputFormatters,
     bool obscureText = false,
     Widget? prefixIcon,
     Widget? suffixIcon,
@@ -532,8 +784,8 @@ class _RegisterTabState extends State<RegisterTab> {
               color: AppColors.navy,
             ),
             children: isRequired
-                ? [
-                    const TextSpan(
+                ? const <InlineSpan>[
+                    TextSpan(
                       text: ' *',
                       style: TextStyle(
                         color: AppColors.gold,
@@ -541,7 +793,7 @@ class _RegisterTabState extends State<RegisterTab> {
                       ),
                     ),
                   ]
-                : [],
+                : const <InlineSpan>[],
           ),
         ),
         const SizedBox(height: 6),
@@ -561,6 +813,7 @@ class _RegisterTabState extends State<RegisterTab> {
             controller: controller,
             keyboardType: keyboardType,
             textInputAction: textInputAction,
+            inputFormatters: inputFormatters,
             obscureText: obscureText,
             onChanged: onChanged,
             style: const TextStyle(
@@ -618,466 +871,481 @@ class _RegisterTabState extends State<RegisterTab> {
 
   @override
   Widget build(BuildContext context) {
-    return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(28, 20, 28, 45),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          _buildRoundedInputField(
-            label: 'Student Number',
-            isRequired: true,
-            hint: 'e.g. 23-123456',
-            controller: studentNumberController,
-            keyboardType: TextInputType.datetime,
-            helperText: 'Format: YY-NNNNNN (e.g. 23-123456)',
-            prefixIcon: const Icon(
-              Icons.tag_rounded,
-              size: 18,
-              color: AppColors.textMuted,
+    return ListView(
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+      padding: const EdgeInsets.fromLTRB(28, 16, 28, 45),
+      children: [
+        _buildRoundedInputField(
+          label: 'Student Number',
+          isRequired: true,
+          hint: 'e.g. 23-123456',
+          controller: studentNumberController,
+          keyboardType: TextInputType.number,
+          inputFormatters: [
+            StudentNumberInputFormatter(),
+          ],
+          helperText: 'Format: YY-NNNNNN (hyphen is added automatically)',
+          prefixIcon: const Icon(
+            Icons.tag_rounded,
+            size: 18,
+            color: AppColors.textMuted,
+          ),
+          onChanged: (_) {
+            setState(() {});
+            _scheduleDraftSave();
+          },
+        ),
+        const SizedBox(height: 16),
+        Row(
+          children: [
+            Expanded(
+              child: _buildRoundedInputField(
+                label: 'Surname',
+                isRequired: true,
+                hint: 'Surname',
+                controller: surnameController,
+                prefixIcon: const Icon(
+                  Icons.person_outline_rounded,
+                  size: 18,
+                  color: AppColors.textMuted,
+                ),
+                onChanged: (_) {
+                  setState(() {});
+                  _scheduleDraftSave();
+                },
+              ),
             ),
-            onChanged: formatStudentNumber,
-          ),
-          const SizedBox(height: 16),
-          Row(
-            children: [
-              Expanded(
-                child: _buildRoundedInputField(
-                  label: 'Surname',
-                  isRequired: true,
-                  hint: 'Surname',
-                  controller: surnameController,
-                  prefixIcon: const Icon(
-                    Icons.person_outline_rounded,
-                    size: 18,
-                    color: AppColors.textMuted,
-                  ),
-                  onChanged: (_) => setState(() {}),
+            const SizedBox(width: 12),
+            Expanded(
+              child: _buildRoundedInputField(
+                label: 'First Name',
+                isRequired: true,
+                hint: 'First name',
+                controller: firstNameController,
+                prefixIcon: const Icon(
+                  Icons.person_outline_rounded,
+                  size: 18,
+                  color: AppColors.textMuted,
                 ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: _buildRoundedInputField(
-                  label: 'First Name',
-                  isRequired: true,
-                  hint: 'First name',
-                  controller: firstNameController,
-                  prefixIcon: const Icon(
-                    Icons.person_outline_rounded,
-                    size: 18,
-                    color: AppColors.textMuted,
-                  ),
-                  onChanged: (_) => setState(() {}),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 16),
-          Row(
-            children: [
-              Expanded(
-                flex: 2,
-                child: _buildRoundedInputField(
-                  label: 'Middle Name',
-                  hint: 'Middle name',
-                  controller: middleNameController,
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: _buildRoundedInputField(
-                  label: 'Extension',
-                  hint: 'Jr., Sr.',
-                  controller: extensionController,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 16),
-          _buildRoundedInputField(
-            label: 'Email Address',
-            isRequired: true,
-            hint: 'Enter your email address',
-            controller: emailController,
-            keyboardType: TextInputType.emailAddress,
-            prefixIcon: const Icon(
-              Icons.mail_outline_rounded,
-              size: 18,
-              color: AppColors.textMuted,
-            ),
-            onChanged: (_) => setState(() {}),
-          ),
-          if (emailController.text.isNotEmpty && !validEmail) ...[
-            const SizedBox(height: 4),
-            const Padding(
-              padding: EdgeInsets.only(left: 12),
-              child: Text(
-                'Enter a valid email address',
-                style: TextStyle(
-                  fontSize: 10,
-                  color: AppColors.error,
-                ),
+                onChanged: (_) {
+                  setState(() {});
+                  _scheduleDraftSave();
+                },
               ),
             ),
           ],
-          const SizedBox(height: 16),
-          _buildRoundedInputField(
-            label: 'Password',
-            isRequired: true,
-            hint: 'Create a password',
-            controller: passwordController,
-            obscureText: hidePassword,
-            prefixIcon: const Icon(
-              Icons.lock_outline_rounded,
-              size: 18,
-              color: AppColors.textMuted,
-            ),
-            onChanged: (_) => setState(() {}),
-            suffixIcon: IconButton(
-              onPressed: () => setState(() => hidePassword = !hidePassword),
-              icon: Icon(
-                hidePassword
-                    ? Icons.visibility_off_outlined
-                    : Icons.visibility_outlined,
-                size: 18,
-                color: AppColors.textMuted,
+        ),
+        const SizedBox(height: 16),
+        Row(
+          children: [
+            Expanded(
+              flex: 2,
+              child: _buildRoundedInputField(
+                label: 'Middle Name',
+                hint: 'Middle name',
+                controller: middleNameController,
+                onChanged: (_) => _scheduleDraftSave(),
               ),
             ),
-          ),
-          const SizedBox(height: 10),
-          Padding(
-            padding: const EdgeInsets.only(left: 6),
-            child: Column(
-              children: [
-                _PasswordRequirement(
-                    passed: hasMinimumLength, text: 'At least 12 characters'),
-                _PasswordRequirement(
-                    passed: hasNumber, text: 'At least one number'),
-                _PasswordRequirement(
-                    passed: hasSpecialCharacter,
-                    text: 'At least one special character'),
-              ],
-            ),
-          ),
-          const SizedBox(height: 16),
-          _buildRoundedInputField(
-            label: 'Confirm Password',
-            isRequired: true,
-            hint: 'Confirm your password',
-            controller: confirmPasswordController,
-            obscureText: hideConfirmPassword,
-            textInputAction: TextInputAction.done,
-            prefixIcon: const Icon(
-              Icons.lock_outline_rounded,
-              size: 18,
-              color: AppColors.textMuted,
-            ),
-            onChanged: (_) => setState(() {}),
-            suffixIcon: IconButton(
-              onPressed: () =>
-                  setState(() => hideConfirmPassword = !hideConfirmPassword),
-              icon: Icon(
-                hideConfirmPassword
-                    ? Icons.visibility_off_outlined
-                    : Icons.visibility_outlined,
-                size: 18,
-                color: AppColors.textMuted,
-              ),
-            ),
-          ),
-          if (confirmPasswordController.text.isNotEmpty) ...[
-            const SizedBox(height: 6),
-            Padding(
-              padding: const EdgeInsets.only(left: 12),
-              child: Row(
-                children: [
-                  Icon(
-                    passwordsMatch
-                        ? Icons.check_circle_rounded
-                        : Icons.cancel_rounded,
-                    size: 14,
-                    color: passwordsMatch ? AppColors.success : AppColors.error,
-                  ),
-                  const SizedBox(width: 6),
-                  Text(
-                    passwordsMatch
-                        ? 'Passwords match'
-                        : 'Passwords do not match',
-                    style: TextStyle(
-                      fontSize: 11,
-                      color:
-                          passwordsMatch ? AppColors.success : AppColors.error,
-                    ),
-                  ),
-                ],
+            const SizedBox(width: 12),
+            Expanded(
+              child: _buildRoundedInputField(
+                label: 'Extension',
+                hint: 'Jr., Sr.',
+                controller: extensionController,
+                onChanged: (_) => _scheduleDraftSave(),
               ),
             ),
           ],
-          const SizedBox(height: 24),
-          RichText(
-            text: const TextSpan(
-              text: 'Profile Picture',
-              style: TextStyle(
-                fontSize: 13,
-                fontWeight: FontWeight.w700,
-                color: AppColors.navy,
-              ),
-              children: [
-                TextSpan(
-                  text: ' *',
-                  style: TextStyle(
-                    color: AppColors.gold,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-              ],
-            ),
+        ),
+        const SizedBox(height: 16),
+        _buildRoundedInputField(
+          label: 'Email Address',
+          isRequired: true,
+          hint: 'Enter your email address',
+          controller: emailController,
+          keyboardType: TextInputType.emailAddress,
+          prefixIcon: const Icon(
+            Icons.mail_outline_rounded,
+            size: 18,
+            color: AppColors.textMuted,
           ),
-          const SizedBox(height: 8),
-          InkWell(
-            onTap: validatingPhoto || registering ? null : pickProfilePhoto,
-            borderRadius: BorderRadius.circular(20),
-            child: Container(
-              width: double.infinity,
-              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 20),
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(20),
-                border: Border.all(
-                  color: facePhotoValid
-                      ? AppColors.success
-                      : const Color(0xFFE2E8F0),
-                  width: 1.5,
-                ),
-                boxShadow: const [
-                  BoxShadow(
-                    color: Color(0x06000000),
-                    blurRadius: 8,
-                    offset: Offset(0, 2),
-                  ),
-                ],
-              ),
-              child: Row(
-                children: [
-                  Container(
-                    width: 44,
-                    height: 44,
-                    decoration: BoxDecoration(
-                      color: facePhotoValid
-                          ? const Color(0xFFDCFCE7)
-                          : const Color(0xFFF1F5F9),
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: validatingPhoto
-                        ? const Padding(
-                            padding: EdgeInsets.all(10),
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2.5,
-                              color: AppColors.navy,
-                            ),
-                          )
-                        : Icon(
-                            facePhotoValid
-                                ? Icons.check_circle_rounded
-                                : Icons.camera_alt_rounded,
-                            size: 24,
-                            color: facePhotoValid
-                                ? AppColors.success
-                                : AppColors.navy,
-                          ),
-                  ),
-                  const SizedBox(width: 14),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          profilePhoto?.name ?? 'Take Profile Photo',
-                          style: const TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.bold,
-                            color: AppColors.navy,
-                          ),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          validatingPhoto
-                              ? 'Scanning reference photo...'
-                              : photoValidationMessage ??
-                                  'Take a clear, well-lit live headshot',
-                          style: TextStyle(
-                            fontSize: 11,
-                            color: facePhotoValid
-                                ? AppColors.success
-                                : AppColors.textMuted,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  if (profilePhoto != null && !validatingPhoto)
-                    IconButton(
-                      onPressed: removeProfilePhoto,
-                      icon: const Icon(
-                        Icons.close_rounded,
-                        color: Colors.grey,
-                        size: 18,
-                      ),
-                    ),
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(height: 20),
-          RichText(
-            text: const TextSpan(
-              text: 'Form 5 Document',
-              style: TextStyle(
-                fontSize: 13,
-                fontWeight: FontWeight.w700,
-                color: AppColors.navy,
-              ),
-              children: [
-                TextSpan(
-                  text: ' *',
-                  style: TextStyle(
-                    color: AppColors.gold,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 8),
-          InkWell(
-            onTap: registering ? null : pickForm5,
-            borderRadius: BorderRadius.circular(20),
-            child: Container(
-              width: double.infinity,
-              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 20),
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(20),
-                border: Border.all(
-                  color: form5 != null
-                      ? AppColors.success
-                      : const Color(0xFFE2E8F0),
-                  width: 1.5,
-                ),
-                boxShadow: const [
-                  BoxShadow(
-                    color: Color(0x06000000),
-                    blurRadius: 8,
-                    offset: Offset(0, 2),
-                  ),
-                ],
-              ),
-              child: Row(
-                children: [
-                  Container(
-                    width: 44,
-                    height: 44,
-                    decoration: BoxDecoration(
-                      color: form5 != null
-                          ? const Color(0xFFDCFCE7)
-                          : const Color(0xFFF1F5F9),
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: Icon(
-                      form5 != null
-                          ? Icons.description_rounded
-                          : Icons.picture_as_pdf_outlined,
-                      size: 24,
-                      color:
-                          form5 != null ? AppColors.success : AppColors.navy,
-                    ),
-                  ),
-                  const SizedBox(width: 14),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          form5?.name ?? 'Upload Form 5 PDF',
-                          style: const TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.bold,
-                            color: AppColors.navy,
-                          ),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        const SizedBox(height: 2),
-                        const Text(
-                          'PDF document only (Maximum 10MB)',
-                          style: TextStyle(
-                            fontSize: 11,
-                            color: AppColors.textMuted,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  if (form5 != null)
-                    IconButton(
-                      onPressed: removeForm5,
-                      icon: const Icon(
-                        Icons.close_rounded,
-                        color: Colors.grey,
-                        size: 18,
-                      ),
-                    ),
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(height: 30),
-          SizedBox(
-            width: double.infinity,
-            height: 50,
-            child: ElevatedButton(
-              onPressed: canRegister ? submitRegistration : null,
-              style: ElevatedButton.styleFrom(
-                backgroundColor: AppColors.navy,
-                disabledBackgroundColor: const Color(0xFFCBD5E1),
-                elevation: 2,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(25),
-                ),
-              ),
-              child: registering
-                  ? const SizedBox(
-                      width: 22,
-                      height: 22,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2.5,
-                        color: Colors.white,
-                      ),
-                    )
-                  : const Text(
-                      'Register & Verify Form 5',
-                      style: TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.bold,
-                        color: Colors.white,
-                      ),
-                    ),
-            ),
-          ),
-          const SizedBox(height: 14),
-          const Center(
+          onChanged: (_) {
+            setState(() {});
+            _scheduleDraftSave();
+          },
+        ),
+        if (emailController.text.isNotEmpty && !validEmail) ...[
+          const SizedBox(height: 4),
+          const Padding(
+            padding: EdgeInsets.only(left: 12),
             child: Text(
-              'Your account will require live facial verification before activation.',
-              textAlign: TextAlign.center,
+              'Enter a valid email address',
               style: TextStyle(
                 fontSize: 10,
-                color: AppColors.textMuted,
+                color: AppColors.error,
               ),
             ),
           ),
         ],
-      ),
+        const SizedBox(height: 16),
+        _buildRoundedInputField(
+          label: 'Password',
+          isRequired: true,
+          hint: 'Create a password',
+          controller: passwordController,
+          obscureText: hidePassword,
+          prefixIcon: const Icon(
+            Icons.lock_outline_rounded,
+            size: 18,
+            color: AppColors.textMuted,
+          ),
+          onChanged: (_) => setState(() {}),
+          suffixIcon: IconButton(
+            onPressed: () => setState(() => hidePassword = !hidePassword),
+            icon: Icon(
+              hidePassword
+                  ? Icons.visibility_off_outlined
+                  : Icons.visibility_outlined,
+              size: 18,
+              color: AppColors.textMuted,
+            ),
+          ),
+        ),
+        const SizedBox(height: 10),
+        Padding(
+          padding: const EdgeInsets.only(left: 6),
+          child: Column(
+            children: [
+              _PasswordRequirement(
+                  passed: hasMinimumLength, text: 'At least 12 characters'),
+              _PasswordRequirement(
+                  passed: hasNumber, text: 'At least one number'),
+              _PasswordRequirement(
+                  passed: hasSpecialCharacter,
+                  text: 'At least one special character'),
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
+        _buildRoundedInputField(
+          label: 'Confirm Password',
+          isRequired: true,
+          hint: 'Confirm your password',
+          controller: confirmPasswordController,
+          obscureText: hideConfirmPassword,
+          textInputAction: TextInputAction.done,
+          prefixIcon: const Icon(
+            Icons.lock_outline_rounded,
+            size: 18,
+            color: AppColors.textMuted,
+          ),
+          onChanged: (_) => setState(() {}),
+          suffixIcon: IconButton(
+            onPressed: () =>
+                setState(() => hideConfirmPassword = !hideConfirmPassword),
+            icon: Icon(
+              hideConfirmPassword
+                  ? Icons.visibility_off_outlined
+                  : Icons.visibility_outlined,
+              size: 18,
+              color: AppColors.textMuted,
+            ),
+          ),
+        ),
+        if (confirmPasswordController.text.isNotEmpty) ...[
+          const SizedBox(height: 6),
+          Padding(
+            padding: const EdgeInsets.only(left: 12),
+            child: Row(
+              children: [
+                Icon(
+                  passwordsMatch
+                      ? Icons.check_circle_rounded
+                      : Icons.cancel_rounded,
+                  size: 14,
+                  color: passwordsMatch ? AppColors.success : AppColors.error,
+                ),
+                const SizedBox(width: 6),
+                Text(
+                  passwordsMatch
+                      ? 'Passwords match'
+                      : 'Passwords do not match',
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: passwordsMatch ? AppColors.success : AppColors.error,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+        const SizedBox(height: 24),
+        RichText(
+          text: const TextSpan(
+            text: 'Profile Picture',
+            style: TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w700,
+              color: AppColors.navy,
+            ),
+            children: [
+              TextSpan(
+                text: ' *',
+                style: TextStyle(
+                  color: AppColors.gold,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 8),
+        InkWell(
+          onTap: validatingPhoto || registering ? null : pickProfilePhoto,
+          borderRadius: BorderRadius.circular(20),
+          child: Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 20),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(20),
+              border: Border.all(
+                color: facePhotoValid
+                    ? AppColors.success
+                    : const Color(0xFFE2E8F0),
+                width: 1.5,
+              ),
+              boxShadow: const [
+                BoxShadow(
+                  color: Color(0x06000000),
+                  blurRadius: 8,
+                  offset: Offset(0, 2),
+                ),
+              ],
+            ),
+            child: Row(
+              children: [
+                Container(
+                  width: 44,
+                  height: 44,
+                  decoration: BoxDecoration(
+                    color: facePhotoValid
+                        ? const Color(0xFFDCFCE7)
+                        : const Color(0xFFF1F5F9),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: validatingPhoto
+                      ? const Padding(
+                          padding: EdgeInsets.all(10),
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2.5,
+                            color: AppColors.navy,
+                          ),
+                        )
+                      : Icon(
+                          facePhotoValid
+                              ? Icons.check_circle_rounded
+                              : Icons.camera_alt_rounded,
+                          size: 24,
+                          color: facePhotoValid
+                              ? AppColors.success
+                              : AppColors.navy,
+                        ),
+                ),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        profilePhoto?.name ?? 'Take Profile Photo',
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.bold,
+                          color: AppColors.navy,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        validatingPhoto
+                            ? 'Scanning reference photo...'
+                            : photoValidationMessage ??
+                                'Take a clear, well-lit live headshot',
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: facePhotoValid
+                              ? AppColors.success
+                              : AppColors.textMuted,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                if (profilePhoto != null && !validatingPhoto)
+                  IconButton(
+                    onPressed: removeProfilePhoto,
+                    icon: const Icon(
+                      Icons.close_rounded,
+                      color: Colors.grey,
+                      size: 18,
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 20),
+        RichText(
+          text: const TextSpan(
+            text: 'Form 5 Document',
+            style: TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w700,
+              color: AppColors.navy,
+            ),
+            children: [
+              TextSpan(
+                text: ' *',
+                style: TextStyle(
+                  color: AppColors.gold,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 8),
+        InkWell(
+          onTap: registering ? null : pickForm5,
+          borderRadius: BorderRadius.circular(20),
+          child: Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 20),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(20),
+              border: Border.all(
+                color: form5 != null
+                    ? AppColors.success
+                    : const Color(0xFFE2E8F0),
+                width: 1.5,
+              ),
+              boxShadow: const [
+                BoxShadow(
+                  color: Color(0x06000000),
+                  blurRadius: 8,
+                  offset: Offset(0, 2),
+                ),
+              ],
+            ),
+            child: Row(
+              children: [
+                Container(
+                  width: 44,
+                  height: 44,
+                  decoration: BoxDecoration(
+                    color: form5 != null
+                        ? const Color(0xFFDCFCE7)
+                        : const Color(0xFFF1F5F9),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Icon(
+                    form5 != null
+                        ? Icons.description_rounded
+                        : Icons.picture_as_pdf_outlined,
+                    size: 24,
+                    color: form5 != null ? AppColors.success : AppColors.navy,
+                  ),
+                ),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        _cachedForm5DisplayName ??
+                            form5?.name ??
+                            'Upload Form 5 PDF',
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.bold,
+                          color: AppColors.navy,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      const SizedBox(height: 2),
+                      const Text(
+                        'PDF document only (Maximum 10MB)',
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: AppColors.textMuted,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                if (form5 != null)
+                  IconButton(
+                    onPressed: removeForm5,
+                    icon: const Icon(
+                      Icons.close_rounded,
+                      color: Colors.grey,
+                      size: 18,
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 30),
+        SizedBox(
+          width: double.infinity,
+          height: 50,
+          child: ElevatedButton(
+            onPressed: canRegister ? submitRegistration : null,
+            style: ElevatedButton.styleFrom(
+              backgroundColor: AppColors.navy,
+              disabledBackgroundColor: const Color(0xFFCBD5E1),
+              elevation: 2,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(25),
+              ),
+            ),
+            child: registering
+                ? const SizedBox(
+                    width: 22,
+                    height: 22,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2.5,
+                      color: Colors.white,
+                    ),
+                  )
+                : const Text(
+                    'Register & Verify Form 5',
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.bold,
+                      color: Colors.white,
+                    ),
+                  ),
+          ),
+        ),
+        const SizedBox(height: 14),
+        const Center(
+          child: Text(
+            'Your account will require live facial verification before activation.',
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 10,
+              color: AppColors.textMuted,
+            ),
+          ),
+        ),
+      ],
     );
   }
 }
@@ -1283,7 +1551,6 @@ class _ProfileCameraScreenState extends State<ProfileCameraScreen> {
     _isProcessingFrame = true;
 
     try {
-      // 1. Detect face first so brightness is measured on the face region
       final inputImage = _toInputImage(image);
       if (inputImage == null) return;
 
@@ -1317,7 +1584,6 @@ class _ProfileCameraScreenState extends State<ProfileCameraScreen> {
       final face = faces.first;
       final bbox = face.boundingBox;
 
-      // 2. Measure brightness specifically on the detected face region
       final double faceBrightness = _measureRegionBrightness(image, bbox);
       if (faceBrightness < _minBrightness) {
         _updateGateState(
@@ -1334,7 +1600,6 @@ class _ProfileCameraScreenState extends State<ProfileCameraScreen> {
         return;
       }
 
-      // 3. Check position and frontal alignment
       final int rotation = _frontCamera?.sensorOrientation ?? 0;
       final bool isRotated = rotation == 90 || rotation == 270;
       final double frameW =
@@ -1418,7 +1683,6 @@ class _ProfileCameraScreenState extends State<ProfileCameraScreen> {
     final int h = image.height;
     final int bytesPerRow = image.planes.first.bytesPerRow;
 
-    // Sample the center 50% of the raw sensor frame so dark backgrounds don't bias luma
     final int startX = (w * 0.25).round();
     final int endX = (w * 0.75).round();
     final int startY = (h * 0.25).round();
@@ -1536,11 +1800,14 @@ class _ProfileCameraScreenState extends State<ProfileCameraScreen> {
       final baked = img.bakeOrientation(decoded);
       final unmirrored = img.flipHorizontal(baked);
 
-      // Gently lift shadow exposure if the captured photo is slightly dim
       double lumaSum = 0;
       int samples = 0;
-      for (int y = unmirrored.height ~/ 4; y < (unmirrored.height * 3) ~/ 4; y += 8) {
-        for (int x = unmirrored.width ~/ 4; x < (unmirrored.width * 3) ~/ 4; x += 8) {
+      for (int y = unmirrored.height ~/ 4;
+          y < (unmirrored.height * 3) ~/ 4;
+          y += 8) {
+        for (int x = unmirrored.width ~/ 4;
+            x < (unmirrored.width * 3) ~/ 4;
+            x += 8) {
           final pixel = unmirrored.getPixel(x, y);
           lumaSum += (pixel.r + pixel.g + pixel.b) / 3.0;
           samples++;
@@ -1631,10 +1898,7 @@ class _ProfileCameraScreenState extends State<ProfileCameraScreen> {
                   color: Color(0xFF475569),
                 ),
               ),
-
               const Spacer(),
-
-              // Circular Viewfinder (Native Sensor Aspect Ratio, Zero Distortion)
               Container(
                 width: 280,
                 height: 280,
@@ -1689,10 +1953,7 @@ class _ProfileCameraScreenState extends State<ProfileCameraScreen> {
                   ),
                 ),
               ),
-
               const SizedBox(height: 24),
-
-              // Alignment & Lighting Loading Fill Bar
               if (_capturedImage == null) ...[
                 ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: 300),
@@ -1782,10 +2043,7 @@ class _ProfileCameraScreenState extends State<ProfileCameraScreen> {
                   ),
                 ),
               ],
-
               const Spacer(),
-
-              // Bottom Action Buttons
               if (_capturedImage == null)
                 Row(
                   children: [
@@ -1818,11 +2076,10 @@ class _ProfileCameraScreenState extends State<ProfileCameraScreen> {
                       child: SizedBox(
                         height: 46,
                         child: ElevatedButton.icon(
-                          onPressed: (_isInitialized &&
-                                  !_isCapturing &&
-                                  isReady)
-                              ? _capturePhoto
-                              : null,
+                          onPressed:
+                              (_isInitialized && !_isCapturing && isReady)
+                                  ? _capturePhoto
+                                  : null,
                           style: ElevatedButton.styleFrom(
                             backgroundColor: const Color(0xFF0F172A),
                             disabledBackgroundColor: const Color(0xFFCBD5E1),

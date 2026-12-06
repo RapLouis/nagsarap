@@ -5,7 +5,6 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import '../core/api_endpoints.dart';
 import 'api_service.dart';
-import 'offline_storage_service.dart';
 
 class AuthResult {
   final bool success;
@@ -16,7 +15,6 @@ class AuthResult {
 
   final bool offline;
 
-  /// Compatibility getter for UI widgets
   bool get isOffline => offline;
 
   const AuthResult({
@@ -41,9 +39,17 @@ class AuthService {
   static const String _cachedStudentKey = 'ccis_cached_student';
   static const String _cachedSessionKey = 'ccis_offline_session_enabled';
 
-  // ===========================================================================
-  // LOGIN
-  // ===========================================================================
+  String get _deleteAccountEndpoint {
+    final logoutPath = ApiEndpoints.logout;
+    if (logoutPath.endsWith('/auth/logout')) {
+      final prefix = logoutPath.substring(
+        0,
+        logoutPath.length - '/auth/logout'.length,
+      );
+      return '$prefix/account/delete';
+    }
+    return '/api/v1/account/delete';
+  }
 
   Future<AuthResult> login({
     required String studentNumber,
@@ -52,7 +58,10 @@ class AuthService {
     try {
       final response = await _api.dio.post(
         ApiEndpoints.login,
-        data: {'student_number': studentNumber.trim(), 'password': password},
+        data: <String, dynamic>{
+          'student_number': studentNumber.trim(),
+          'password': password,
+        },
         options: Options(
           sendTimeout: const Duration(seconds: 10),
           receiveTimeout: const Duration(seconds: 10),
@@ -95,11 +104,10 @@ class AuthService {
       await _api.saveToken(token.toString());
 
       final parsed = _extractUserAndStudent(root);
-
       final user = parsed.$1;
       final student = parsed.$2;
 
-      await _saveOfflineSession(user: user, student: student);
+      await saveOfflineSession(user: user, student: student);
 
       return AuthResult(
         success: true,
@@ -148,10 +156,6 @@ class AuthService {
     }
   }
 
-  // ===========================================================================
-  // CURRENT USER / SESSION RESTORE
-  // ===========================================================================
-
   Future<AuthResult> me() async {
     final token = await _api.getToken();
 
@@ -197,11 +201,10 @@ class AuthService {
       }
 
       final parsed = _extractUserAndStudent(root);
-
       final user = parsed.$1;
       final student = parsed.$2;
 
-      await _saveOfflineSession(user: user, student: student);
+      await saveOfflineSession(user: user, student: student);
 
       return AuthResult(
         success: true,
@@ -240,80 +243,6 @@ class AuthService {
       );
     }
   }
-
-  // ===========================================================================
-  // DELETE ACCOUNT
-  // ===========================================================================
-
-  Future<AuthResult> deleteAccount({required String password}) async {
-    try {
-      final response = await _api.dio.post(
-        '/api/v1/account/delete',
-        data: {'password': password},
-        options: Options(
-          sendTimeout: const Duration(seconds: 15),
-          receiveTimeout: const Duration(seconds: 15),
-        ),
-      );
-
-      final root = _asMap(response.data);
-
-      if (response.statusCode == 200 && root?['success'] == true) {
-        await _clearLocalSession();
-        await OfflineStorageService.instance.clearAll();
-
-        return AuthResult(
-          success: true,
-          message:
-              root?['message']?.toString() ??
-              'Your account has been permanently deleted.',
-        );
-      }
-
-      if (root != null) {
-        if (root['errors'] is Map) {
-          final errors = Map<String, dynamic>.from(root['errors'] as Map);
-          if (errors.isNotEmpty) {
-            final first = errors.values.first;
-            final msg = (first is List && first.isNotEmpty)
-                ? first.first.toString()
-                : first.toString();
-            return AuthResult(success: false, message: msg);
-          }
-        }
-
-        if (root['message'] != null &&
-            root['message'].toString().trim().isNotEmpty) {
-          return AuthResult(
-            success: false,
-            message: root['message'].toString(),
-          );
-        }
-      }
-
-      return const AuthResult(
-        success: false,
-        message: 'Unable to delete account. Please verify your password.',
-      );
-    } on DioException catch (e) {
-      if (e.response == null) {
-        return const AuthResult(
-          success: false,
-          message: 'Internet connection is required to delete your account.',
-        );
-      }
-      return AuthResult(success: false, message: _extractErrorMessage(e));
-    } catch (_) {
-      return const AuthResult(
-        success: false,
-        message: 'Unable to delete account. Please try again.',
-      );
-    }
-  }
-
-  // ===========================================================================
-  // RESTORE OFFLINE SESSION
-  // ===========================================================================
 
   Future<AuthResult> restoreOfflineSession() async {
     try {
@@ -385,11 +314,7 @@ class AuthService {
     }
   }
 
-  // ===========================================================================
-  // SAVE SERVER-VERIFIED SESSION
-  // ===========================================================================
-
-  Future<void> _saveOfflineSession({
+  Future<void> saveOfflineSession({
     required Map<String, dynamic>? user,
     required Map<String, dynamic>? student,
   }) async {
@@ -405,10 +330,6 @@ class AuthService {
       await _storage.write(key: _cachedSessionKey, value: 'true');
     }
   }
-
-  // ===========================================================================
-  // LOGOUT
-  // ===========================================================================
 
   Future<void> logout() async {
     try {
@@ -426,16 +347,81 @@ class AuthService {
     }
   }
 
+  Future<AuthResult> deleteAccount({required String password}) async {
+    try {
+      final response = await _api.dio.post(
+        _deleteAccountEndpoint,
+        data: <String, dynamic>{'password': password},
+        options: Options(
+          sendTimeout: const Duration(seconds: 15),
+          receiveTimeout: const Duration(seconds: 15),
+        ),
+      );
+
+      final statusCode = response.statusCode ?? 500;
+      final root = _asMap(response.data);
+
+      if (statusCode == 401) {
+        await _clearLocalSession();
+        return AuthResult(
+          success: false,
+          message:
+              _extractMapErrorMessage(root) ??
+              'Your login session has expired. Please log in again.',
+        );
+      }
+
+      if (statusCode >= 200 && statusCode < 300) {
+        if (root != null && root['success'] == false) {
+          return AuthResult(
+            success: false,
+            message:
+                _extractMapErrorMessage(root) ??
+                'Unable to delete your account.',
+          );
+        }
+
+        await _clearLocalSession();
+
+        return AuthResult(
+          success: true,
+          message:
+              root?['message']?.toString() ??
+              'Your account has been permanently deleted.',
+        );
+      }
+
+      return AuthResult(
+        success: false,
+        message:
+            _extractMapErrorMessage(root) ??
+            (statusCode == 422
+                ? 'Incorrect password. Please try again.'
+                : 'Unable to delete your account.'),
+      );
+    } on DioException catch (e) {
+      if (e.response == null) {
+        return const AuthResult(
+          success: false,
+          message: 'An internet connection is required to delete your account.',
+        );
+      }
+
+      return AuthResult(success: false, message: _extractErrorMessage(e));
+    } catch (_) {
+      return const AuthResult(
+        success: false,
+        message: 'Unable to delete your account. Please try again.',
+      );
+    }
+  }
+
   Future<void> _clearLocalSession() async {
     await _api.removeToken();
     await _storage.delete(key: _cachedUserKey);
     await _storage.delete(key: _cachedStudentKey);
     await _storage.delete(key: _cachedSessionKey);
   }
-
-  // ===========================================================================
-  // SESSION STATE
-  // ===========================================================================
 
   Future<bool> hasSavedSession() {
     return _api.hasToken();
@@ -452,10 +438,6 @@ class AuthService {
 
     return enabled == 'true';
   }
-
-  // ===========================================================================
-  // RESPONSE PARSING
-  // ===========================================================================
 
   Map<String, dynamic> _payload(Map<String, dynamic> root) {
     if (root['data'] is Map) {
@@ -503,9 +485,34 @@ class AuthService {
     return null;
   }
 
-  // ===========================================================================
-  // ERROR PARSING
-  // ===========================================================================
+  String? _extractMapErrorMessage(Map<String, dynamic>? data) {
+    if (data == null) return null;
+
+    if (data['errors'] is Map) {
+      final errors = Map<String, dynamic>.from(data['errors'] as Map);
+      if (errors.isNotEmpty) {
+        final first = errors.values.first;
+        if (first is List && first.isNotEmpty) {
+          final msg = first.first?.toString().trim();
+          if (msg != null && msg.isNotEmpty) return msg;
+        }
+        final msg = first?.toString().trim();
+        if (msg != null && msg.isNotEmpty) return msg;
+      }
+    }
+
+    if (data['message'] != null) {
+      final msg = data['message'].toString().trim();
+      if (msg.isNotEmpty) return msg;
+    }
+
+    if (data['error'] != null) {
+      final msg = data['error'].toString().trim();
+      if (msg.isNotEmpty) return msg;
+    }
+
+    return null;
+  }
 
   String _extractErrorMessage(DioException exception) {
     final response = exception.response;
@@ -514,30 +521,9 @@ class AuthService {
       return 'Unable to connect to the server.';
     }
 
-    if (response.data is Map) {
-      final data = Map<String, dynamic>.from(response.data as Map);
-
-      if (data['message'] != null) {
-        return data['message'].toString();
-      }
-
-      if (data['error'] != null) {
-        return data['error'].toString();
-      }
-
-      if (data['errors'] is Map) {
-        final errors = Map<String, dynamic>.from(data['errors'] as Map);
-
-        if (errors.isNotEmpty) {
-          final first = errors.values.first;
-
-          if (first is List && first.isNotEmpty) {
-            return first.first.toString();
-          }
-
-          return first.toString();
-        }
-      }
+    final mapMessage = _extractMapErrorMessage(_asMap(response.data));
+    if (mapMessage != null) {
+      return mapMessage;
     }
 
     switch (response.statusCode) {

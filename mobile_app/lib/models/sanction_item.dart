@@ -223,7 +223,8 @@ class SanctionSummary {
     return SanctionSummary(
       unsettledBalance: toDouble(json['unsettled_balance']),
       activeCount: count,
-      isCleared: json['is_cleared'] is bool ? json['is_cleared'] as bool : count == 0,
+      isCleared:
+          json['is_cleared'] is bool ? json['is_cleared'] as bool : count == 0,
       fineRatePerLog: toDouble(json['fine_rate_per_log']),
     );
   }

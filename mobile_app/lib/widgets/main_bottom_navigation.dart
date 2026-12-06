@@ -20,6 +20,25 @@ class MainBottomNavigation extends StatelessWidget {
     this.onScan,
   });
 
+  static Route<void> tabRoute(Widget screen) {
+    return PageRouteBuilder<void>(
+      pageBuilder: (context, animation, secondaryAnimation) => screen,
+      transitionDuration: const Duration(milliseconds: 160),
+      reverseTransitionDuration: const Duration(milliseconds: 140),
+      transitionsBuilder: (context, animation, secondaryAnimation, child) {
+        final curved = CurvedAnimation(
+          parent: animation,
+          curve: Curves.easeOutCubic,
+          reverseCurve: Curves.easeInCubic,
+        );
+        return FadeTransition(
+          opacity: curved,
+          child: child,
+        );
+      },
+    );
+  }
+
   static Widget scannerButton(
     BuildContext context, {
     int currentIndex = -1,
@@ -62,29 +81,16 @@ class MainBottomNavigation extends StatelessWidget {
       return;
     }
 
-    final navigator = Navigator.of(context);
-    if (navigator.canPop()) {
-      navigator.popUntil((route) => route.isFirst);
-    } else {
-      navigator.pushReplacement(
-        MaterialPageRoute<void>(
-          builder: (_) => const HomeScreen(),
-        ),
-      );
-    }
+    Navigator.of(context).pushAndRemoveUntil(
+      tabRoute(const HomeScreen()),
+      (route) => false,
+    );
   }
 
   void _navigateToTab(BuildContext context, int targetIndex, Widget screen) {
     if (currentIndex == targetIndex) return;
 
-    final route = MaterialPageRoute<void>(builder: (_) => screen);
-    final navigator = Navigator.of(context);
-
-    if (currentIndex == 0) {
-      navigator.push(route);
-    } else {
-      navigator.pushReplacement(route);
-    }
+    Navigator.of(context).pushReplacement(tabRoute(screen));
   }
 
   @override
@@ -121,7 +127,7 @@ class MainBottomNavigation extends StatelessWidget {
                 bottom: bottomInset > 0 ? 0 : 6,
               ),
               child: SizedBox(
-                height: 60,
+                height: 58,
                 child: Row(
                   children: [
                     Expanded(
@@ -215,46 +221,52 @@ class MainBottomNavigation extends StatelessWidget {
         onTap: onTap,
         borderRadius: BorderRadius.circular(12),
         child: SizedBox(
-          height: 60,
+          height: 58,
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              Stack(
-                clipBehavior: Clip.none,
-                children: [
-                  Icon(activeIcon, color: color, size: 22),
-                  if (badgeCount > 0)
-                    Positioned(
-                      right: -5,
-                      top: -3,
-                      child: Container(
-                        padding: const EdgeInsets.all(3),
-                        decoration: const BoxDecoration(
-                          color: Color(0xFFEF4444),
-                          shape: BoxShape.circle,
-                        ),
-                        constraints: const BoxConstraints(
-                          minWidth: 14,
-                          minHeight: 14,
-                        ),
-                        child: Text(
-                          '$badgeCount',
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 8,
-                            fontWeight: FontWeight.w800,
+              SizedBox(
+                width: 24,
+                height: 24,
+                child: Stack(
+                  clipBehavior: Clip.none,
+                  alignment: Alignment.center,
+                  children: [
+                    Icon(activeIcon, color: color, size: 20.5),
+                    if (badgeCount > 0)
+                      Positioned(
+                        right: -4,
+                        top: -2,
+                        child: Container(
+                          padding: const EdgeInsets.all(3),
+                          decoration: const BoxDecoration(
+                            color: Color(0xFFEF4444),
+                            shape: BoxShape.circle,
                           ),
-                          textAlign: TextAlign.center,
+                          constraints: const BoxConstraints(
+                            minWidth: 14,
+                            minHeight: 14,
+                          ),
+                          child: Text(
+                            '$badgeCount',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 8,
+                              fontWeight: FontWeight.w800,
+                            ),
+                            textAlign: TextAlign.center,
+                          ),
                         ),
                       ),
-                    ),
-                ],
+                  ],
+                ),
               ),
-              const SizedBox(height: 4),
+              const SizedBox(height: 3),
               Text(
                 label,
                 maxLines: 1,
-                overflow: TextOverflow.ellipsis,
+                softWrap: false,
+                overflow: TextOverflow.fade,
                 style: TextStyle(
                   color: color,
                   fontSize: 10.5,

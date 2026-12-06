@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
@@ -72,6 +74,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   List<EventItem> _events = const [];
   List<AttendanceHistoryItem> _historyRecords = const [];
+  Map<String, List<_EventCheckpointInfo>> _checkpointCache = const {};
 
   int _attendanceCount = 0;
   int _unreadCount = 0;
@@ -82,10 +85,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Map<String, dynamic>? _currentUser;
   Map<String, dynamic>? _currentStudent;
 
+  Timer? _windowTicker;
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+
+    _currentUser = widget.user;
+    _currentStudent = widget.student;
+
+    _startWindowTicker();
 
     final dashboardLoad = _loadDashboard();
     _restoreIdentity();
@@ -103,16 +113,30 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
   }
 
+  void _startWindowTicker() {
+    _windowTicker?.cancel();
+    _windowTicker = Timer.periodic(const Duration(seconds: 15), (_) {
+      if (mounted && _todayEvents.isNotEmpty) {
+        setState(() {});
+      }
+    });
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     super.didChangeAppLifecycleState(state);
     if (state == AppLifecycleState.resumed) {
+      _startWindowTicker();
       _loadDashboard(showMainLoader: false);
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive) {
+      _windowTicker?.cancel();
     }
   }
 
   @override
   void dispose() {
+    _windowTicker?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -132,9 +156,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     return 'Student';
   }
 
-  String get _studentNumber {
-    return _readStudent(['student_number', 'student_no']);
-  }
+  String get _studentNumber => _readStudent(['student_number', 'student_no']);
 
   String _readStudent(List<String> keys) {
     for (final key in keys) {
@@ -187,17 +209,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _loadProfilePhoto() async {
-    final photo = await ProfileService.instance.getProfilePhoto();
-    if (!mounted) return;
-    setState(() {
-      _profilePhoto = photo;
-    });
-  }
-
-  Future<void> _refreshSanctionsQuietly() async {
     try {
-      await SanctionService.instance.getSanctions();
-    } catch (_) {}
+      final photo = await ProfileService.instance.getProfilePhoto();
+      if (!mounted) return;
+      setState(() {
+        _profilePhoto = photo;
+      });
+    } catch (e) {
+      debugPrint('HOME PROFILE PHOTO ERROR: $e');
+    }
   }
 
   Widget _profileAvatar({double radius = 17}) {
@@ -225,6 +245,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     ]);
   }
 
+  Future<void> _syncSanctionsSafely() async {
+    try {
+      await SanctionService.instance.getSanctions();
+    } catch (e) {
+      debugPrint('SANCTION SYNC ERROR: $e');
+    }
+  }
+
   Future<void> _loadDashboard({bool showMainLoader = true}) async {
     if (_dashboardBusy) return;
     _dashboardBusy = true;
@@ -240,83 +268,76 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       final pendingBefore =
           await AttendanceService.instance.pendingOfflineCount();
 
-      if (mounted) {
+      if (mounted && pendingBefore != _pendingOfflineCount) {
         setState(() {
           _pendingOfflineCount = pendingBefore;
         });
       }
 
-      final eventResult = await EventService.instance.getEvents();
-      if (!mounted) return;
-
       if (pendingBefore > 0) {
-        setState(() {
-          _syncingOffline = true;
-        });
-
+        if (mounted) setState(() => _syncingOffline = true);
         try {
           final syncResult =
               await AttendanceService.instance.syncPendingAttendances();
           if (mounted) {
-            setState(() {
-              _pendingOfflineCount = syncResult.remaining;
-            });
+            setState(() => _pendingOfflineCount = syncResult.remaining);
           }
         } catch (e) {
           debugPrint('HOME OFFLINE SYNC ERROR: $e');
-          final remaining =
-              await AttendanceService.instance.pendingOfflineCount();
-          if (mounted) {
-            setState(() {
-              _pendingOfflineCount = remaining;
-            });
-          }
         } finally {
-          if (mounted) {
-            setState(() {
-              _syncingOffline = false;
-            });
-          }
+          if (mounted) setState(() => _syncingOffline = false);
         }
       }
 
-      final historyResult =
-          await AttendanceHistoryService.instance.getHistory();
-      final notificationResult =
-          await NotificationService.instance.getNotifications();
-      _refreshSanctionsQuietly();
+      final results = await Future.wait([
+        EventService.instance.getEvents(),
+        AttendanceHistoryService.instance.getHistory(),
+        NotificationService.instance.getNotifications(),
+        _syncSanctionsSafely(),
+      ]);
+
+      final eventResult = results[0] as EventResult;
+      final historyResult = results[1] as AttendanceHistoryResult;
+      final notificationResult = results[2] as NotificationResult;
 
       final pendingAfter =
           await AttendanceService.instance.pendingOfflineCount();
 
       if (!mounted) return;
 
+      final nextEvents = eventResult.success ? eventResult.events : _events;
+      final nextHistory =
+          historyResult.success ? historyResult.records : _historyRecords;
+
+      final rebuiltCache = <String, List<_EventCheckpointInfo>>{};
+      for (final evt in nextEvents) {
+        rebuiltCache[_eventCacheKey(evt)] = _computeEventCheckpoints(
+          evt,
+          nextHistory,
+        );
+      }
+
       setState(() {
         _pendingOfflineCount = pendingAfter;
 
         if (eventResult.success) {
-          _events = eventResult.events;
+          _events = nextEvents;
           _error = null;
-        } else {
-          _events = const [];
+        } else if (_events.isEmpty) {
           _error = eventResult.message;
         }
 
         if (historyResult.success) {
-          _historyRecords = historyResult.records;
+          _historyRecords = nextHistory;
           _attendanceCount =
-              historyResult.records.where((r) => r.isRecorded).length;
-        } else {
-          _historyRecords = const [];
-          _attendanceCount = 0;
+              nextHistory.where((r) => r.isRecorded).length;
         }
 
         if (notificationResult.success) {
           _unreadCount = notificationResult.unreadCount;
-        } else {
-          _unreadCount = 0;
         }
 
+        _checkpointCache = rebuiltCache;
         _loading = false;
       });
     } catch (e) {
@@ -324,12 +345,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = 'Unable to load the dashboard.';
+        if (_events.isEmpty) {
+          _error = 'Unable to load the dashboard.';
+        }
       });
     } finally {
       _dashboardBusy = false;
     }
   }
+
+  String _eventCacheKey(EventItem event) =>
+      '${event.id ?? event.name}_${event.eventDate}';
 
   List<EventItem> get _todayEvents =>
       _events.where((event) => event.isToday).toList();
@@ -337,36 +363,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   List<EventItem> get _upcomingEvents =>
       _events.where((event) => event.isUpcoming).toList();
 
-  // --------------------------------------------------------------------------
-  // 4-CHECKPOINT + LEGACY 2-CHECKPOINT SCHEDULE & STATUS EVALUATION
-  // --------------------------------------------------------------------------
-
-  Map<String, dynamic>? _resolveActiveDayMap(EventItem event) {
-    final rawDays = event.raw['days'];
-    if (rawDays is! List || rawDays.isEmpty) return null;
-
-    final todayStr = DateFormat('yyyy-MM-dd').format(DateTime.now());
-    for (final entry in rawDays) {
-      if (entry is Map) {
-        final dateVal = entry['date']?.toString().trim() ??
-            entry['event_date']?.toString().trim();
-        if (dateVal != null && dateVal.startsWith(todayStr)) {
-          return Map<String, dynamic>.from(entry);
-        }
-      }
-    }
-
-    final first = rawDays.first;
-    return first is Map ? Map<String, dynamic>.from(first) : null;
-  }
-
   bool _isCheckpointRecordedInHistory(
-    EventItem event, {
+    EventItem event,
+    List<AttendanceHistoryItem> historyList, {
     required int slotIndex,
     required String checkpointKey,
     required AttendanceSessionType sessionType,
   }) {
-    final recordedHistory = _historyRecords.where((r) {
+    final recordedHistory = historyList.where((r) {
       if (!r.isRecorded) return false;
       if (event.id != null && r.eventId != null) {
         return r.eventId == event.id;
@@ -411,361 +415,50 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     return false;
   }
 
-  List<_EventCheckpointInfo> _getEventCheckpoints(EventItem event) {
+  List<_EventCheckpointInfo> _computeEventCheckpoints(
+    EventItem event,
+    List<AttendanceHistoryItem> historyList,
+  ) {
     final raw = event.raw;
+    final baseDate = event.date ?? DateTime.now();
 
-    // 0. Primary parser from EventItem (`days[].slots[]` with morning_* / afternoon_*)
-    final modelCheckpoints = event.todayCheckpoints;
-    if (modelCheckpoints.isNotEmpty) {
-      return modelCheckpoints.map((cp) {
-        final sessionType = cp.isTimeOut
-            ? AttendanceSessionType.timeOut
-            : AttendanceSessionType.timeIn;
-        final isAfternoon = cp.checkpointKey.startsWith('afternoon');
-        final shortLabel =
-            '${isAfternoon ? 'PM' : 'AM'} ${cp.isTimeOut ? 'Out' : 'In'}';
-        final recorded = event.isCheckpointRecorded(
-              cp.slotIndex,
-              cp.checkpointKey,
-            ) ||
-            _readBool(raw['has_${cp.checkpointKey}']) ||
-            _isCheckpointRecordedInHistory(
-              event,
-              slotIndex: cp.slotIndex,
-              checkpointKey: cp.checkpointKey,
-              sessionType: sessionType,
-            );
-
-        return _EventCheckpointInfo(
-          slotIndex: cp.slotIndex,
-          checkpointKey: cp.checkpointKey,
-          label: cp.label,
-          shortLabel: shortLabel,
-          windowText: _formatWindowPair(cp.startTime, cp.endTime),
-          start: _parseTimeToDateTime(cp.startTime),
-          end: _parseTimeToDateTime(cp.endTime),
-          isRecorded: recorded,
-          sessionType: sessionType,
-        );
-      }).toList();
-    }
-
-    final dayMap = _resolveActiveDayMap(event);
-    final rawSlots = dayMap?['slots'];
-
-    // 1. Multi-slot structure (`days[].slots[]`)
-    if (rawSlots is List && rawSlots.isNotEmpty) {
-      final list = <_EventCheckpointInfo>[];
-      for (int i = 0; i < rawSlots.length; i++) {
-        final slotObj = rawSlots[i];
-        if (slotObj is! Map) continue;
-        final slotMap = Map<String, dynamic>.from(slotObj);
-
-        final slotIndex =
-            int.tryParse(slotMap['slot_index']?.toString() ?? '') ?? i;
-
-        final hasCombinedMorningAfternoon = _firstNonEmpty(slotMap, [
-                  'morning_time_in_start',
-                  'morning_time_out_start',
-                ]) !=
-                null ||
-            _firstNonEmpty(slotMap, [
-                  'afternoon_time_in_start',
-                  'afternoon_time_out_start',
-                ]) !=
-                null;
-
-        if (hasCombinedMorningAfternoon) {
-          void addCombinedSession(
-            String prefix,
-            String labelPrefix,
-            String shortPrefix,
-            bool isTimeIn,
-          ) {
-            final suffix = isTimeIn ? 'time_in' : 'time_out';
-            final key = '${prefix}_$suffix';
-            final startRaw = _firstNonEmpty(slotMap, [
-              '${key}_start',
-              if (prefix == 'morning') '${suffix}_start',
-            ]);
-            final endRaw = _firstNonEmpty(slotMap, [
-              '${key}_end',
-              if (prefix == 'morning') '${suffix}_end',
-            ]);
-            if (startRaw == null && endRaw == null) return;
-
-            final sessionType = isTimeIn
-                ? AttendanceSessionType.timeIn
-                : AttendanceSessionType.timeOut;
-            final recorded = event.isCheckpointRecorded(slotIndex, key) ||
-                _readBool(slotMap['has_$key'] ?? raw['has_$key']) ||
-                _isCheckpointRecordedInHistory(
-                  event,
-                  slotIndex: slotIndex,
-                  checkpointKey: key,
-                  sessionType: sessionType,
-                );
-
-            list.add(
-              _EventCheckpointInfo(
-                slotIndex: slotIndex,
-                checkpointKey: key,
-                label: '$labelPrefix ${isTimeIn ? 'Time-In' : 'Time-Out'}',
-                shortLabel: '$shortPrefix ${isTimeIn ? 'In' : 'Out'}',
-                windowText: _formatWindowPair(startRaw, endRaw),
-                start: startRaw != null ? _parseTimeToDateTime(startRaw) : null,
-                end: endRaw != null ? _parseTimeToDateTime(endRaw) : null,
-                isRecorded: recorded,
-                sessionType: sessionType,
-              ),
-            );
-          }
-
-          if (slotMap['morning_enabled'] != false &&
-              slotMap['has_morning'] != false) {
-            addCombinedSession('morning', 'Morning', 'AM', true);
-            addCombinedSession('morning', 'Morning', 'AM', false);
-          }
-          if (slotMap['afternoon_enabled'] != false &&
-              slotMap['has_afternoon'] != false) {
-            addCombinedSession('afternoon', 'Afternoon', 'PM', true);
-            addCombinedSession('afternoon', 'Afternoon', 'PM', false);
-          }
-          continue;
-        }
-
-        final periodRaw =
-            (slotMap['period'] ?? slotMap['session'] ?? slotMap['name'] ?? '')
-                .toString()
-                .trim()
-                .toLowerCase();
-
-        final bool isMorning = periodRaw == 'morning' || slotIndex == 0;
-        final bool isAfternoon = periodRaw == 'afternoon' || slotIndex == 1;
-
-        final String prefixKey = isMorning
-            ? 'morning'
-            : (isAfternoon ? 'afternoon' : 'slot_$slotIndex');
-        final String prefixLabel = isMorning
-            ? 'Morning'
-            : (isAfternoon ? 'Afternoon' : 'Session ${slotIndex + 1}');
-        final String shortPrefix = isMorning
-            ? 'AM'
-            : (isAfternoon ? 'PM' : 'S${slotIndex + 1}');
-
-        final inStartRaw = _firstNonEmpty(slotMap, [
-              'time_in_start',
-              'time_in_start_time',
-              'time_in_from',
-              'start_time',
-            ]) ??
-            _parseRangePart(
-              _firstNonEmpty(slotMap, ['time_in', 'time_in_window']),
-              first: true,
-            );
-        final inEndRaw = _firstNonEmpty(slotMap, [
-              'time_in_end',
-              'time_in_end_time',
-              'time_in_to',
-              'time_in_until',
-            ]) ??
-            _parseRangePart(
-              _firstNonEmpty(slotMap, ['time_in', 'time_in_window']),
-              first: false,
-            );
-
-        final outStartRaw = _firstNonEmpty(slotMap, [
-              'time_out_start',
-              'time_out_start_time',
-              'time_out_from',
-            ]) ??
-            _parseRangePart(
-              _firstNonEmpty(slotMap, ['time_out', 'time_out_window']),
-              first: true,
-            );
-        final outEndRaw = _firstNonEmpty(slotMap, [
-              'time_out_end',
-              'time_out_end_time',
-              'time_out_to',
-              'time_out_until',
-              'end_time',
-            ]) ??
-            _parseRangePart(
-              _firstNonEmpty(slotMap, ['time_out', 'time_out_window']),
-              first: false,
-            );
-
-        final inKey = '${prefixKey}_time_in';
-        final outKey = '${prefixKey}_time_out';
-
-        final inRecorded = _readBool(
-              slotMap['has_time_in'] ??
-                  slotMap['time_in_recorded'] ??
-                  raw['has_$inKey'],
-            ) ||
-            _isCheckpointRecordedInHistory(
-              event,
-              slotIndex: slotIndex,
-              checkpointKey: inKey,
-              sessionType: AttendanceSessionType.timeIn,
-            );
-
-        final outRecorded = _readBool(
-              slotMap['has_time_out'] ??
-                  slotMap['time_out_recorded'] ??
-                  raw['has_$outKey'],
-            ) ||
-            _isCheckpointRecordedInHistory(
-              event,
-              slotIndex: slotIndex,
-              checkpointKey: outKey,
-              sessionType: AttendanceSessionType.timeOut,
-            );
-
-        final inStartDt =
-            inStartRaw != null ? _parseTimeToDateTime(inStartRaw) : null;
-        final inEndDt =
-            inEndRaw != null ? _parseTimeToDateTime(inEndRaw) : null;
-        final outStartDt =
-            outStartRaw != null ? _parseTimeToDateTime(outStartRaw) : null;
-        final outEndDt =
-            outEndRaw != null ? _parseTimeToDateTime(outEndRaw) : null;
-
-        list.add(
-          _EventCheckpointInfo(
-            slotIndex: slotIndex,
-            checkpointKey: inKey,
-            label: '$prefixLabel Time-In',
-            shortLabel: '$shortPrefix In',
-            windowText: _formatWindowPair(inStartRaw, inEndRaw),
-            start: inStartDt,
-            end: inEndDt,
-            isRecorded: inRecorded,
-            sessionType: AttendanceSessionType.timeIn,
-          ),
-        );
-
-        list.add(
-          _EventCheckpointInfo(
-            slotIndex: slotIndex,
-            checkpointKey: outKey,
-            label: '$prefixLabel Time-Out',
-            shortLabel: '$shortPrefix Out',
-            windowText: _formatWindowPair(outStartRaw, outEndRaw),
-            start: outStartDt,
-            end: outEndDt,
-            isRecorded: outRecorded,
-            sessionType: AttendanceSessionType.timeOut,
-          ),
-        );
-      }
-      if (list.isNotEmpty) return list;
-    }
-
-    // 2. Top-level morning_* / afternoon_* keys
-    final hasTopLevelMorning = _firstNonEmpty(raw, [
-          'morning_time_in_start',
-          'morning_time_in_end',
-          'morning_time_in',
-          'morning_time_out_start',
-          'morning_time_out_end',
-          'morning_time_out',
-        ]) !=
-        null;
-    final hasTopLevelAfternoon = _firstNonEmpty(raw, [
-          'afternoon_time_in_start',
-          'afternoon_time_in_end',
-          'afternoon_time_in',
-          'afternoon_time_out_start',
-          'afternoon_time_out_end',
-          'afternoon_time_out',
-        ]) !=
-        null;
-
-    if (hasTopLevelMorning || hasTopLevelAfternoon) {
-      final list = <_EventCheckpointInfo>[];
-      void addPrefixed(
-        int slotIndex,
-        String prefix,
-        String labelPrefix,
-        String shortPrefix,
-        bool isTimeIn,
-      ) {
-        final suffix = isTimeIn ? 'time_in' : 'time_out';
-        final key = '${prefix}_$suffix';
-        final startRaw = _firstNonEmpty(raw, [
-              '${key}_start',
-              '${key}_start_time',
-              '${key}_from',
-            ]) ??
-            _parseRangePart(
-              _firstNonEmpty(raw, [key, '${key}_window']),
-              first: true,
-            );
-        final endRaw = _firstNonEmpty(raw, [
-              '${key}_end',
-              '${key}_end_time',
-              '${key}_to',
-            ]) ??
-            _parseRangePart(
-              _firstNonEmpty(raw, [key, '${key}_window']),
-              first: false,
-            );
-        final sessionType = isTimeIn
-            ? AttendanceSessionType.timeIn
-            : AttendanceSessionType.timeOut;
-        final recorded = _readBool(raw['has_$key']) ||
-            _isCheckpointRecordedInHistory(
-              event,
-              slotIndex: slotIndex,
-              checkpointKey: key,
-              sessionType: sessionType,
-            );
-
-        list.add(
-          _EventCheckpointInfo(
-            slotIndex: slotIndex,
-            checkpointKey: key,
-            label: '$labelPrefix ${isTimeIn ? 'Time-In' : 'Time-Out'}',
-            shortLabel: '$shortPrefix ${isTimeIn ? 'In' : 'Out'}',
-            windowText: _formatWindowPair(startRaw, endRaw),
-            start: startRaw != null ? _parseTimeToDateTime(startRaw) : null,
-            end: endRaw != null ? _parseTimeToDateTime(endRaw) : null,
-            isRecorded: recorded,
+    return event.todayCheckpoints.map((cp) {
+      final sessionType = cp.isTimeOut
+          ? AttendanceSessionType.timeOut
+          : AttendanceSessionType.timeIn;
+      final isAfternoon = cp.checkpointKey.startsWith('afternoon');
+      final shortLabel =
+          '${isAfternoon ? 'PM' : 'AM'} ${cp.isTimeOut ? 'Out' : 'In'}';
+      final recorded = event.isCheckpointRecorded(
+            cp.slotIndex,
+            cp.checkpointKey,
+          ) ||
+          _readBool(raw['has_${cp.checkpointKey}']) ||
+          _isCheckpointRecordedInHistory(
+            event,
+            historyList,
+            slotIndex: cp.slotIndex,
+            checkpointKey: cp.checkpointKey,
             sessionType: sessionType,
-          ),
-        );
-      }
+          );
 
-      if (hasTopLevelMorning) {
-        addPrefixed(0, 'morning', 'Morning', 'AM', true);
-        addPrefixed(0, 'morning', 'Morning', 'AM', false);
-      }
-      if (hasTopLevelAfternoon) {
-        addPrefixed(1, 'afternoon', 'Afternoon', 'PM', true);
-        addPrefixed(1, 'afternoon', 'Afternoon', 'PM', false);
-      }
-      return list;
-    }
-
-    return const [];
+      return _EventCheckpointInfo(
+        slotIndex: cp.slotIndex,
+        checkpointKey: cp.checkpointKey,
+        label: cp.label,
+        shortLabel: shortLabel,
+        windowText: _formatWindowPair(cp.startTime, cp.endTime),
+        start: _parseTimeToDateTime(cp.startTime, baseDate: baseDate),
+        end: _parseTimeToDateTime(cp.endTime, baseDate: baseDate),
+        isRecorded: recorded,
+        sessionType: sessionType,
+      );
+    }).toList();
   }
 
-  String? _firstNonEmpty(Map<String, dynamic> map, List<String> keys) {
-    for (final key in keys) {
-      final val = map[key];
-      if (val == null) continue;
-      final str = val.toString().trim();
-      if (str.isNotEmpty && str.toLowerCase() != 'null') return str;
-    }
-    return null;
-  }
-
-  String? _parseRangePart(String? rangeStr, {required bool first}) {
-    if (rangeStr == null || !rangeStr.contains(RegExp(r'[-–]'))) return null;
-    final parts = rangeStr.split(RegExp(r'[-–]')).map((s) => s.trim()).toList();
-    if (parts.length < 2) return null;
-    return first ? parts.first : parts.last;
+  List<_EventCheckpointInfo> _getEventCheckpoints(EventItem event) {
+    return _checkpointCache[_eventCacheKey(event)] ??
+        _computeEventCheckpoints(event, _historyRecords);
   }
 
   String _formatWindowPair(String? startRaw, String? endRaw) {
@@ -884,14 +577,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     if (hasTimeIn && hasTimeOut) return null;
 
     final now = DateTime.now();
+    final baseDate = event.date ?? now;
 
     bool isInsideWindow(String windowStr) {
       final parts =
           windowStr.split(RegExp(r'[-–]')).map((s) => s.trim()).toList();
       if (parts.length < 2) return false;
 
-      final start = _parseTimeToDateTime(parts[0]);
-      final end = _parseTimeToDateTime(parts[1]);
+      final start = _parseTimeToDateTime(parts[0], baseDate: baseDate);
+      final end = _parseTimeToDateTime(parts[1], baseDate: baseDate);
       if (start == null || end == null) return false;
 
       DateTime adjustedEnd = end;
@@ -925,10 +619,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _openCalendar() async {
-    await Navigator.of(context).push(
-      MaterialPageRoute<void>(builder: (_) => const CalendarScreen()),
+    await Navigator.of(context).pushReplacement(
+      MainBottomNavigation.tabRoute(const CalendarScreen()),
     );
-    if (mounted) await _loadDashboard(showMainLoader: false);
   }
 
   Future<void> _openProfile() async {
@@ -936,8 +629,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       MaterialPageRoute<void>(builder: (_) => const ProfileScreen()),
     );
     if (mounted) {
-      await _loadProfilePhoto();
-      await _loadDashboard(showMainLoader: false);
+      await Future.wait([
+        _loadProfilePhoto(),
+        _loadDashboard(showMainLoader: false),
+      ]);
     }
   }
 
@@ -1233,8 +928,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                     child: ListView.separated(
                       shrinkWrap: true,
                       itemCount: items.length,
-                      separatorBuilder: (_, _) => const SizedBox(height: 8),
-                      itemBuilder: (_, index) {
+                      separatorBuilder: (context, index) =>
+                          const SizedBox(height: 8),
+                      itemBuilder: (context, index) {
                         final evt = items[index];
                         final checkpoints = _getEventCheckpoints(evt);
                         final scheduleSnippet = checkpoints.isNotEmpty
@@ -1314,8 +1010,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final activeCheckpoint = _getActiveCheckpointForEvent(event);
     final activeSession = _getActiveSessionForEvent(event);
     final isWindowActive = activeSession != null;
-    final nextCheckpoint =
-        (!isWindowActive && !isCompleted) ? _getNextUpcomingCheckpointForEvent(event) : null;
+    final nextCheckpoint = (!isWindowActive && !isCompleted)
+        ? _getNextUpcomingCheckpointForEvent(event)
+        : null;
     final isDark = themeController.isDarkMode;
 
     final morningCheckpoints = checkpoints
@@ -1327,8 +1024,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final hasSplitSessions =
         morningCheckpoints.isNotEmpty && afternoonCheckpoints.isNotEmpty;
 
-    final venueLocation =
-        event.venue.isNotEmpty ? event.venue : 'Main Campus';
+    final venueLocation = event.venue.isNotEmpty ? event.venue : 'Main Campus';
 
     final surfaceSubtle =
         isDark ? const Color(0xFF0F172A) : const Color(0xFFF8FAFC);
@@ -1412,13 +1108,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                         decoration: BoxDecoration(
                           color: isCompleted
                               ? const Color(0xFFDCFCE7)
-                              : (isWindowActive
+                              : (isWindowActive || hasPartial
                                   ? const Color(0xFFFEF3C7)
-                                  : (hasPartial
-                                      ? const Color(0xFFFEF3C7)
-                                      : (isDark
-                                          ? const Color(0xFF334155)
-                                          : const Color(0xFFEEF2FF)))),
+                                  : (isDark
+                                      ? const Color(0xFF334155)
+                                      : const Color(0xFFEEF2FF))),
                           borderRadius: BorderRadius.circular(8),
                         ),
                         child: Text(
@@ -1441,7 +1135,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                     ],
                   ),
                   const SizedBox(height: 16),
-                  // Compact Date & Venue Bar
                   Container(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 14,
@@ -1866,10 +1559,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     return clean;
   }
 
-  DateTime? _parseTimeToDateTime(String timeStr) {
+  DateTime? _parseTimeToDateTime(String timeStr, {DateTime? baseDate}) {
     final clean = timeStr.trim();
     if (clean.isEmpty || clean.toLowerCase() == 'tba') return null;
-    final now = DateTime.now();
+    final ref = baseDate ?? DateTime.now();
 
     final amPmMatch = RegExp(
       r'(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)',
@@ -1886,7 +1579,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       if (period == 'PM' && hour < 12) hour += 12;
       if (period == 'AM' && hour == 12) hour = 0;
 
-      return DateTime(now.year, now.month, now.day, hour, minute, second);
+      return DateTime(ref.year, ref.month, ref.day, hour, minute, second);
     }
 
     final h24Match = RegExp(
@@ -1899,16 +1592,16 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       final second =
           h24Match.group(3) != null ? int.parse(h24Match.group(3)!) : 0;
 
-      return DateTime(now.year, now.month, now.day, hour, minute, second);
+      return DateTime(ref.year, ref.month, ref.day, hour, minute, second);
     }
 
     final iso = DateTime.tryParse(clean);
     if (iso != null) {
       final local = iso.toLocal();
       return DateTime(
-        now.year,
-        now.month,
-        now.day,
+        ref.year,
+        ref.month,
+        ref.day,
         local.hour,
         local.minute,
         local.second,
@@ -1928,8 +1621,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       'timeInWindow',
       'time_in_range',
       'time_in_slot',
-      'time_in_text',
-      'timeInText',
     ]);
 
     if (combinedWindow != null && combinedWindow.contains(RegExp(r'[-–]'))) {
@@ -1944,62 +1635,19 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final rawStart = _extractEventProperty(event, [
           'morning_time_in_start',
           'time_in_start',
-          'timeInStart',
-          'time_in_start_time',
-          'timeInStartTime',
-          'time_in_window_start',
-          'timeInWindowStart',
           'time_in_from',
-          'timeInFrom',
-          'time_in_open',
-          'timeInOpen',
-          'timein_start',
-          'in_start',
         ]) ??
         event.startTime;
 
     final rawEnd = _extractEventProperty(event, [
       'morning_time_in_end',
       'time_in_end',
-      'timeInEnd',
-      'time_in_end_time',
-      'timeInEndTime',
-      'time_in_window_end',
-      'timeInWindowEnd',
       'time_in_to',
-      'timeInTo',
-      'time_in_close',
-      'timeInClose',
-      'timein_end',
-      'in_end',
     ]);
 
     final startStr = _formatTime12Hour(rawStart);
-
     if (rawEnd != null && rawEnd.isNotEmpty) {
-      final endStr = _formatTime12Hour(rawEnd);
-      return '$startStr – $endStr';
-    }
-
-    final rawOutStart = _extractEventProperty(event, [
-      'morning_time_out_start',
-      'time_out_start',
-      'timeOutStart',
-      'time_out_start_time',
-      'timeOutStartTime',
-      'time_out_window_start',
-      'timeOutWindowStart',
-      'time_out_from',
-      'timeOutFrom',
-      'time_out_open',
-      'timeOutOpen',
-      'timeout_start',
-      'out_start',
-    ]);
-
-    if (rawOutStart != null && rawOutStart.isNotEmpty) {
-      final endStr = _formatTime12Hour(rawOutStart);
-      return '$startStr – $endStr';
+      return '$startStr – ${_formatTime12Hour(rawEnd)}';
     }
 
     final dtStart = _parseTimeToDateTime(rawStart);
@@ -2020,8 +1668,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       'timeOutWindow',
       'time_out_range',
       'time_out_slot',
-      'time_out_text',
-      'timeOutText',
     ]);
 
     if (combinedWindow != null && combinedWindow.contains(RegExp(r'[-–]'))) {
@@ -2036,62 +1682,19 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final rawEnd = _extractEventProperty(event, [
           'morning_time_out_end',
           'time_out_end',
-          'timeOutEnd',
-          'time_out_end_time',
-          'timeOutEndTime',
-          'time_out_window_end',
-          'timeOutWindowEnd',
           'time_out_to',
-          'timeOutTo',
-          'time_out_close',
-          'timeOutClose',
-          'timeout_end',
-          'out_end',
         ]) ??
         event.endTime;
 
     final rawStart = _extractEventProperty(event, [
       'morning_time_out_start',
       'time_out_start',
-      'timeOutStart',
-      'time_out_start_time',
-      'timeOutStartTime',
-      'time_out_window_start',
-      'timeOutWindowStart',
       'time_out_from',
-      'timeOutFrom',
-      'time_out_open',
-      'timeOutOpen',
-      'timeout_start',
-      'out_start',
     ]);
 
     final endStr = _formatTime12Hour(rawEnd);
-
     if (rawStart != null && rawStart.isNotEmpty) {
-      final startStr = _formatTime12Hour(rawStart);
-      return '$startStr – $endStr';
-    }
-
-    final rawInEnd = _extractEventProperty(event, [
-      'morning_time_in_end',
-      'time_in_end',
-      'timeInEnd',
-      'time_in_end_time',
-      'timeInEndTime',
-      'time_in_window_end',
-      'timeInWindowEnd',
-      'time_in_to',
-      'timeInTo',
-      'time_in_close',
-      'timeInClose',
-      'timein_end',
-      'in_end',
-    ]);
-
-    if (rawInEnd != null && rawInEnd.isNotEmpty) {
-      final startStr = _formatTime12Hour(rawInEnd);
-      return '$startStr – $endStr';
+      return '${_formatTime12Hour(rawStart)} – $endStr';
     }
 
     final dtStart = _parseTimeToDateTime(event.startTime);
@@ -2137,24 +1740,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     return null;
   }
 
-  String? _extractEventProperty(EventItem event, List<String> keys) {
-    final foundInRaw = _findInMap(event.raw, keys);
-    if (foundInRaw != null) return foundInRaw;
-
-    final cleanTargets =
-        keys.map((k) => k.toLowerCase().replaceAll('_', '')).toList();
-    for (final entry in event.raw.entries) {
-      final keyClean = entry.key.toString().toLowerCase().replaceAll('_', '');
-      if (cleanTargets.contains(keyClean) && entry.value != null) {
-        final val = entry.value.toString().trim();
-        if (val.isNotEmpty && val.toLowerCase() != 'null') {
-          return val;
-        }
-      }
-    }
-
-    return null;
-  }
+  String? _extractEventProperty(EventItem event, List<String> keys) =>
+      _findInMap(event.raw, keys);
 
   @override
   Widget build(BuildContext context) {
@@ -2694,7 +2281,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      // Title, Venue subtitle, and Status Pill
                       Row(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
@@ -2781,7 +2367,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                         ],
                       ),
                       const SizedBox(height: 12),
-                      // Compact 2-Column Schedule Grid
                       if (hasSplitSessions)
                         Row(
                           crossAxisAlignment: CrossAxisAlignment.start,

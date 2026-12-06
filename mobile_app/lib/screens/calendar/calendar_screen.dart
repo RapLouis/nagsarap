@@ -8,6 +8,8 @@ import '../../models/attendance_history_item.dart';
 import '../../models/event_item.dart';
 import '../../services/attendance_history_service.dart';
 import '../../services/event_service.dart';
+import '../../services/notification_service.dart';
+import '../../widgets/main_app_header.dart';
 import '../../widgets/main_bottom_navigation.dart';
 
 class CalendarScreen extends StatefulWidget {
@@ -18,9 +20,9 @@ class CalendarScreen extends StatefulWidget {
 }
 
 class _CalendarScreenState extends State<CalendarScreen> {
-  static const Color navy = Color(0xFF1B1F5C);
+  static const Color navy = Color(0xFF080878);
   static const Color gold = Color(0xFFFFC800);
-  static const Color muted = Color(0xFF94A3B8);
+  static const Color muted = Color(0xFF64748B);
 
   static const Color eventColor = Color(0xFFD97706);
   static const Color partialColor = Color(0xFFF59E0B);
@@ -32,6 +34,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
 
   List<EventItem> _events = const [];
   List<AttendanceHistoryItem> _attendanceRecords = const [];
+  int _unreadCount = 0;
 
   late DateTime _selectedDate;
   late DateTime _displayedMonth;
@@ -54,9 +57,15 @@ class _CalendarScreenState extends State<CalendarScreen> {
     }
 
     try {
-      final eventResult = await EventService.instance.getEvents();
-      final historyResult =
-          await AttendanceHistoryService.instance.getHistory();
+      final results = await Future.wait([
+        EventService.instance.getEvents(),
+        AttendanceHistoryService.instance.getHistory(),
+        NotificationService.instance.getNotifications(),
+      ]);
+
+      final eventResult = results[0] as EventResult;
+      final historyResult = results[1] as AttendanceHistoryResult;
+      final notificationResult = results[2] as NotificationResult;
 
       if (!mounted) return;
 
@@ -66,6 +75,9 @@ class _CalendarScreenState extends State<CalendarScreen> {
           _events = const [];
           _attendanceRecords =
               historyResult.success ? historyResult.records : const [];
+          if (notificationResult.success) {
+            _unreadCount = notificationResult.unreadCount;
+          }
           _error = eventResult.message;
         });
         return;
@@ -76,6 +88,9 @@ class _CalendarScreenState extends State<CalendarScreen> {
         _events = eventResult.events;
         _attendanceRecords =
             historyResult.success ? historyResult.records : const [];
+        if (notificationResult.success) {
+          _unreadCount = notificationResult.unreadCount;
+        }
         _error = null;
       });
     } catch (e) {
@@ -226,7 +241,6 @@ class _CalendarScreenState extends State<CalendarScreen> {
     }
 
     final midpoint = start.add(end.difference(start) ~/ 2);
-
     final outFmt = DateFormat('h:mm a');
     return '${outFmt.format(start)} – ${outFmt.format(midpoint)}';
   }
@@ -240,7 +254,6 @@ class _CalendarScreenState extends State<CalendarScreen> {
     }
 
     final midpoint = start.add(end.difference(start) ~/ 2);
-
     final outFmt = DateFormat('h:mm a');
     return '${outFmt.format(midpoint)} – ${outFmt.format(end)}';
   }
@@ -262,14 +275,6 @@ class _CalendarScreenState extends State<CalendarScreen> {
   void _selectDate(DateTime date) {
     setState(() {
       _selectedDate = DateTime(date.year, date.month, date.day);
-    });
-  }
-
-  void _goToToday() {
-    final now = DateTime.now();
-    setState(() {
-      _selectedDate = DateTime(now.year, now.month, now.day);
-      _displayedMonth = DateTime(now.year, now.month);
     });
   }
 
@@ -298,19 +303,19 @@ class _CalendarScreenState extends State<CalendarScreen> {
           elevation: 12,
           backgroundColor: isDark ? const Color(0xFF1E293B) : Colors.white,
           shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(24),
+            borderRadius: BorderRadius.circular(20),
           ),
           clipBehavior: Clip.antiAlias,
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
               Container(
-                height: 6,
+                height: 5,
                 width: double.infinity,
                 color: statusColor,
               ),
               Padding(
-                padding: const EdgeInsets.all(22),
+                padding: const EdgeInsets.all(20),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -323,13 +328,15 @@ class _CalendarScreenState extends State<CalendarScreen> {
                           child: Text(
                             event.name,
                             style: TextStyle(
-                              fontSize: 19,
-                              fontWeight: FontWeight.w800,
+                              fontSize: 17,
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: -0.2,
                               color: isDark ? Colors.white : navy,
-                              height: 1.2,
+                              height: 1.25,
                             ),
                           ),
                         ),
+                        const SizedBox(width: 8),
                         InkWell(
                           onTap: () => Navigator.of(ctx).pop(),
                           borderRadius: BorderRadius.circular(20),
@@ -338,13 +345,13 @@ class _CalendarScreenState extends State<CalendarScreen> {
                             decoration: BoxDecoration(
                               color: isDark
                                   ? const Color(0xFF334155)
-                                  : Colors.grey.shade100,
+                                  : const Color(0xFFF1F5F9),
                               shape: BoxShape.circle,
                             ),
-                            child: const Icon(
+                            child: Icon(
                               Icons.close_rounded,
-                              color: Colors.grey,
-                              size: 20,
+                              color: isDark ? Colors.white70 : muted,
+                              size: 18,
                             ),
                           ),
                         ),
@@ -353,12 +360,12 @@ class _CalendarScreenState extends State<CalendarScreen> {
                     const SizedBox(height: 10),
                     Container(
                       padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 6,
+                        horizontal: 10,
+                        vertical: 5,
                       ),
                       decoration: BoxDecoration(
                         color: statusColor.withValues(alpha: 0.12),
-                        borderRadius: BorderRadius.circular(12),
+                        borderRadius: BorderRadius.circular(8),
                         border: Border.all(
                           color: statusColor.withValues(alpha: 0.25),
                         ),
@@ -380,8 +387,8 @@ class _CalendarScreenState extends State<CalendarScreen> {
                             child: Text(
                               '$statusLabel • Recorded $recordsCount/2',
                               style: TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.w800,
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w700,
                                 color: statusColor,
                               ),
                             ),
@@ -389,28 +396,28 @@ class _CalendarScreenState extends State<CalendarScreen> {
                         ],
                       ),
                     ),
-                    const SizedBox(height: 18),
+                    const SizedBox(height: 16),
                     Divider(
                       height: 1,
                       color: isDark
                           ? const Color(0xFF334155)
                           : const Color(0xFFE2E8F0),
                     ),
-                    const SizedBox(height: 18),
+                    const SizedBox(height: 16),
                     _buildModalDetailRow(
                       icon: Icons.login_rounded,
                       iconColor: gold,
                       title: 'Time-In Window',
                       subtitle: _getTimeInWindow(event),
                     ),
-                    const SizedBox(height: 14),
+                    const SizedBox(height: 12),
                     _buildModalDetailRow(
                       icon: Icons.logout_rounded,
                       iconColor: gold,
                       title: 'Time-Out Window',
                       subtitle: _getTimeOutWindow(event),
                     ),
-                    const SizedBox(height: 14),
+                    const SizedBox(height: 12),
                     _buildModalDetailRow(
                       icon: Icons.location_on_rounded,
                       iconColor: isDark ? gold : navy,
@@ -418,17 +425,17 @@ class _CalendarScreenState extends State<CalendarScreen> {
                       subtitle:
                           event.venue.isEmpty ? 'Main Campus' : event.venue,
                     ),
-                    const SizedBox(height: 14),
+                    const SizedBox(height: 12),
                     _buildModalDetailRow(
                       icon: Icons.radar_rounded,
-                      iconColor: hasGeofence ? attendedColor : Colors.grey,
+                      iconColor: hasGeofence ? attendedColor : muted,
                       title: 'Geofence Requirement',
                       subtitle: hasGeofence
                           ? 'Active (${event.geofenceRadius.round()}m radius enforced)'
                           : 'Disabled (Any location allowed)',
                     ),
                     if (event.description.isNotEmpty) ...[
-                      const SizedBox(height: 18),
+                      const SizedBox(height: 16),
                       Container(
                         width: double.infinity,
                         padding: const EdgeInsets.all(12),
@@ -446,20 +453,25 @@ class _CalendarScreenState extends State<CalendarScreen> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            const Text(
+                            Text(
                               'Description',
                               style: TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.bold,
-                                color: muted,
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                                color: isDark
+                                    ? const Color(0xFF94A3B8)
+                                    : muted,
                               ),
                             ),
                             const SizedBox(height: 4),
                             Text(
                               event.description,
                               style: TextStyle(
-                                fontSize: 13,
-                                color: isDark ? Colors.white70 : Colors.black87,
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w500,
+                                color: isDark
+                                    ? const Color(0xFFE2E8F0)
+                                    : const Color(0xFF1E293B),
                                 height: 1.4,
                               ),
                             ),
@@ -467,7 +479,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
                         ),
                       ),
                     ],
-                    const SizedBox(height: 22),
+                    const SizedBox(height: 20),
                     SizedBox(
                       width: double.infinity,
                       child: ElevatedButton(
@@ -477,15 +489,15 @@ class _CalendarScreenState extends State<CalendarScreen> {
                           foregroundColor: isDark ? navy : Colors.white,
                           elevation: 0,
                           shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(14),
+                            borderRadius: BorderRadius.circular(12),
                           ),
-                          padding: const EdgeInsets.symmetric(vertical: 14),
+                          padding: const EdgeInsets.symmetric(vertical: 13),
                         ),
                         child: const Text(
                           'Close',
                           style: TextStyle(
-                            fontWeight: FontWeight.bold,
-                            fontSize: 14,
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w700,
                           ),
                         ),
                       ),
@@ -517,7 +529,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
             color: iconColor.withValues(alpha: 0.12),
             borderRadius: BorderRadius.circular(10),
           ),
-          child: Icon(icon, size: 18, color: iconColor),
+          child: Icon(icon, size: 17, color: iconColor),
         ),
         const SizedBox(width: 12),
         Expanded(
@@ -526,10 +538,10 @@ class _CalendarScreenState extends State<CalendarScreen> {
             children: [
               Text(
                 title,
-                style: const TextStyle(
-                  fontSize: 11,
-                  color: muted,
-                  fontWeight: FontWeight.w500,
+                style: TextStyle(
+                  fontSize: 11.5,
+                  color: isDark ? const Color(0xFF94A3B8) : muted,
+                  fontWeight: FontWeight.w600,
                 ),
               ),
               const SizedBox(height: 2),
@@ -537,7 +549,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
                 subtitle,
                 style: TextStyle(
                   fontSize: 13,
-                  fontWeight: FontWeight.bold,
+                  fontWeight: FontWeight.w700,
                   color: isDark ? Colors.white : navy,
                 ),
               ),
@@ -548,71 +560,96 @@ class _CalendarScreenState extends State<CalendarScreen> {
     );
   }
 
+  BoxDecoration _cardDecoration(bool isDark, {Color? borderColor}) {
+    return BoxDecoration(
+      color: isDark ? const Color(0xFF1E293B) : Colors.white,
+      borderRadius: BorderRadius.circular(16),
+      border: Border.all(
+        color: borderColor ??
+            (isDark ? const Color(0xFF334155) : const Color(0xFFE2E8F0)),
+      ),
+      boxShadow: isDark
+          ? null
+          : [
+              BoxShadow(
+                color: const Color(0xFF0F172A).withValues(alpha: 0.035),
+                blurRadius: 12,
+                offset: const Offset(0, 4),
+              ),
+            ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final isDark = themeController.isDarkMode;
+    return ListenableBuilder(
+      listenable: themeController,
+      builder: (context, _) {
+        final isDark = themeController.isDarkMode;
 
-    return Scaffold(
-      backgroundColor: Theme.of(context).scaffoldBackgroundColor,
-      appBar: AppBar(
-        backgroundColor: isDark ? const Color(0xFF1E293B) : navy,
-        foregroundColor: Colors.white,
-        elevation: 0,
-        title: const Text(
-          'Calendar',
-          style: TextStyle(fontWeight: FontWeight.w700, color: Colors.white),
-        ),
-        actions: [
-          TextButton(
-            onPressed: _goToToday,
-            child: const Text(
-              'Today',
-              style: TextStyle(color: gold, fontWeight: FontWeight.w700),
+        return Scaffold(
+          backgroundColor:
+              isDark ? const Color(0xFF0F172A) : const Color(0xFFF4F6FA),
+          appBar: MainAppHeader(
+            onLogoTap: _loadCalendar,
+            busy: _loading,
+          ),
+          body: RefreshIndicator(
+            color: gold,
+            onRefresh: _loadCalendar,
+            child: ListView(
+              physics: const AlwaysScrollableScrollPhysics(),
+              padding: const EdgeInsets.fromLTRB(16, 18, 16, 110),
+              children: [
+                _buildCalendar(),
+                const SizedBox(height: 12),
+                _buildCompactLegend(),
+                const SizedBox(height: 20),
+                Row(
+                  children: [
+                    Container(
+                      width: 4,
+                      height: 16,
+                      decoration: BoxDecoration(
+                        color: gold,
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        DateFormat('EEEE, MMMM d, yyyy').format(_selectedDate),
+                        style: TextStyle(
+                          fontSize: 15.5,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: -0.2,
+                          color: isDark ? Colors.white : navy,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                if (_loading)
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 70),
+                    child: Center(child: CircularProgressIndicator(color: gold)),
+                  )
+                else if (_error != null)
+                  _buildError()
+                else if (_selectedEvents.isEmpty)
+                  _buildEmpty()
+                else
+                  ..._selectedEvents.map(_buildEventCard),
+              ],
             ),
           ),
-          const SizedBox(width: 5),
-        ],
-      ),
-      body: RefreshIndicator(
-        color: gold,
-        onRefresh: _loadCalendar,
-        child: ListView(
-          physics: const AlwaysScrollableScrollPhysics(),
-          padding: const EdgeInsets.fromLTRB(18, 16, 18, 110),
-          children: [
-            _buildCalendar(),
-            const SizedBox(height: 14),
-            _buildCompactLegend(),
-            const SizedBox(height: 22),
-            Text(
-              DateFormat('EEEE, MMMM d, yyyy').format(_selectedDate),
-              style: TextStyle(
-                fontSize: 18,
-                fontWeight: FontWeight.w800,
-                color: isDark ? Colors.white : navy,
-              ),
-            ),
-            const SizedBox(height: 12),
-            if (_loading)
-              const Padding(
-                padding: EdgeInsets.symmetric(vertical: 70),
-                child: Center(child: CircularProgressIndicator(color: gold)),
-              )
-            else if (_error != null)
-              _buildError()
-            else if (_selectedEvents.isEmpty)
-              _buildEmpty()
-            else
-              ..._selectedEvents.map(_buildEventCard),
-          ],
-        ),
-      ),
-      bottomNavigationBar: const MainBottomNavigation(currentIndex: 2),
-      floatingActionButton: MainBottomNavigation.scannerButton(
-        context,
-        currentIndex: 2,
-      ),
-      floatingActionButtonLocation: FloatingActionButtonLocation.centerDocked,
+          bottomNavigationBar: MainBottomNavigation(
+            currentIndex: 2,
+            notificationBadge: _unreadCount,
+          ),
+        );
+      },
     );
   }
 
@@ -627,21 +664,8 @@ class _CalendarScreenState extends State<CalendarScreen> {
     final rows = (totalCells / 7).ceil();
 
     return Container(
-      padding: const EdgeInsets.fromLTRB(12, 12, 12, 14),
-      decoration: BoxDecoration(
-        color: isDark ? const Color(0xFF1E293B) : Colors.white,
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(
-          color: isDark ? const Color(0xFF334155) : const Color(0xFFE2E8F0),
-        ),
-        boxShadow: const [
-          BoxShadow(
-            color: Colors.black12,
-            blurRadius: 8,
-            offset: Offset(0, 3),
-          ),
-        ],
-      ),
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 14),
+      decoration: _cardDecoration(isDark),
       child: Column(
         children: [
           Row(
@@ -659,8 +683,9 @@ class _CalendarScreenState extends State<CalendarScreen> {
                   textAlign: TextAlign.center,
                   style: TextStyle(
                     color: isDark ? Colors.white : navy,
-                    fontSize: 17,
-                    fontWeight: FontWeight.w800,
+                    fontSize: 15.5,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: -0.2,
                   ),
                 ),
               ),
@@ -673,7 +698,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
               ),
             ],
           ),
-          const SizedBox(height: 8),
+          const SizedBox(height: 6),
           const Row(
             children: [
               _DayLabel('S'),
@@ -693,7 +718,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
                 final day = cell - leadingDays + 1;
 
                 if (day < 1 || day > lastDay.day) {
-                  return const Expanded(child: SizedBox(height: 48));
+                  return const Expanded(child: SizedBox(height: 46));
                 }
 
                 final date = DateTime(
@@ -740,7 +765,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
       onTap: () => _selectDate(date),
       borderRadius: BorderRadius.circular(28),
       child: SizedBox(
-        height: 48,
+        height: 46,
         child: Center(
           child: Stack(
             alignment: Alignment.center,
@@ -783,10 +808,12 @@ class _CalendarScreenState extends State<CalendarScreen> {
                         ? (isDark ? navy : Colors.white)
                         : (today
                             ? (isDark ? gold : navy)
-                            : (isDark ? Colors.white70 : Colors.black87)),
+                            : (isDark
+                                ? const Color(0xFFE2E8F0)
+                                : const Color(0xFF1E293B))),
                     fontSize: 12,
                     fontWeight: (selected || today)
-                        ? FontWeight.w800
+                        ? FontWeight.w700
                         : FontWeight.w600,
                   ),
                 ),
@@ -802,21 +829,8 @@ class _CalendarScreenState extends State<CalendarScreen> {
     final isDark = themeController.isDarkMode;
 
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-      decoration: BoxDecoration(
-        color: isDark ? const Color(0xFF1E293B) : Colors.white,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(
-          color: isDark ? const Color(0xFF334155) : const Color(0xFFE2E8F0),
-        ),
-        boxShadow: const [
-          BoxShadow(
-            color: Colors.black12,
-            blurRadius: 4,
-            offset: Offset(0, 2),
-          ),
-        ],
-      ),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+      decoration: _cardDecoration(isDark),
       child: const Row(
         mainAxisAlignment: MainAxisAlignment.spaceAround,
         children: [
@@ -850,123 +864,121 @@ class _CalendarScreenState extends State<CalendarScreen> {
         ? attendedColor
         : (partiallyAttended ? partialColor : eventColor);
 
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        onTap: () => _showEventDetailsModal(event),
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      decoration: _cardDecoration(
+        isDark,
+        borderColor: statusColor.withValues(alpha: 0.35),
+      ),
+      child: Material(
+        color: Colors.transparent,
         borderRadius: BorderRadius.circular(16),
-        child: Container(
-          width: double.infinity,
-          margin: const EdgeInsets.only(bottom: 12),
-          padding: const EdgeInsets.all(14),
-          decoration: BoxDecoration(
-            color: isDark ? const Color(0xFF1E293B) : Colors.white,
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(
-              color: statusColor.withValues(alpha: 0.3),
+        child: InkWell(
+          onTap: () => _showEventDetailsModal(event),
+          borderRadius: BorderRadius.circular(16),
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Container(
+                  width: 4,
+                  height: 70,
+                  decoration: BoxDecoration(
+                    color: statusColor,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Expanded(
+                            child: Text(
+                              event.name,
+                              style: TextStyle(
+                                color: isDark ? Colors.white : navy,
+                                fontSize: 15.5,
+                                fontWeight: FontWeight.w700,
+                                letterSpacing: -0.2,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 9,
+                              vertical: 4,
+                            ),
+                            decoration: BoxDecoration(
+                              color: statusColor.withValues(alpha: 0.12),
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(
+                                color: statusColor.withValues(alpha: 0.22),
+                              ),
+                            ),
+                            child: Text(
+                              '$recordsCount/2',
+                              style: TextStyle(
+                                color: statusColor,
+                                fontSize: 11,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          Icon(
+                            Icons.login_rounded,
+                            color: isDark ? gold : navy,
+                            size: 14,
+                          ),
+                          const SizedBox(width: 6),
+                          Text(
+                            'In: ${_getTimeInWindow(event)}',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: isDark
+                                  ? const Color(0xFFE2E8F0)
+                                  : const Color(0xFF1E293B),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      Row(
+                        children: [
+                          Icon(
+                            Icons.logout_rounded,
+                            color: isDark ? gold : navy,
+                            size: 14,
+                          ),
+                          const SizedBox(width: 6),
+                          Text(
+                            'Out: ${_getTimeOutWindow(event)}',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: isDark
+                                  ? const Color(0xFFE2E8F0)
+                                  : const Color(0xFF1E293B),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ],
             ),
-            boxShadow: const [
-              BoxShadow(
-                color: Colors.black12,
-                blurRadius: 4,
-                offset: Offset(0, 2),
-              ),
-            ],
-          ),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Container(
-                width: 4,
-                height: 72,
-                decoration: BoxDecoration(
-                  color: statusColor,
-                  borderRadius: BorderRadius.circular(2),
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Expanded(
-                          child: Text(
-                            event.name,
-                            style: TextStyle(
-                              color: isDark ? Colors.white : navy,
-                              fontSize: 15,
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                        ),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 4,
-                          ),
-                          decoration: BoxDecoration(
-                            color: statusColor.withValues(alpha: 0.12),
-                            borderRadius: BorderRadius.circular(12),
-                            border: Border.all(
-                              color: statusColor.withValues(alpha: 0.2),
-                            ),
-                          ),
-                          child: Text(
-                            '$recordsCount/2',
-                            style: TextStyle(
-                              color: statusColor,
-                              fontSize: 11,
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    Row(
-                      children: [
-                        Icon(
-                          Icons.login_rounded,
-                          color: isDark ? gold : navy,
-                          size: 14,
-                        ),
-                        const SizedBox(width: 6),
-                        Text(
-                          'In: ${_getTimeInWindow(event)}',
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w600,
-                            color: isDark ? Colors.white70 : Colors.black87,
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 3),
-                    Row(
-                      children: [
-                        Icon(
-                          Icons.logout_rounded,
-                          color: isDark ? gold : navy,
-                          size: 14,
-                        ),
-                        const SizedBox(width: 6),
-                        Text(
-                          'Out: ${_getTimeOutWindow(event)}',
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w600,
-                            color: isDark ? Colors.white70 : Colors.black87,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-            ],
           ),
         ),
       ),
@@ -977,35 +989,41 @@ class _CalendarScreenState extends State<CalendarScreen> {
     final isDark = themeController.isDarkMode;
 
     return Container(
-      padding: const EdgeInsets.all(28),
-      decoration: BoxDecoration(
-        color: isDark ? const Color(0xFF1E293B) : Colors.white,
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(
-          color: isDark ? const Color(0xFF334155) : const Color(0xFFE2E8F0),
-        ),
-      ),
+      padding: const EdgeInsets.symmetric(vertical: 28, horizontal: 16),
+      decoration: _cardDecoration(isDark),
       child: Column(
         children: [
-          Icon(
-            Icons.event_busy_outlined,
-            color: isDark ? gold : navy,
-            size: 40,
+          Container(
+            width: 46,
+            height: 46,
+            decoration: BoxDecoration(
+              color: (isDark ? gold : navy).withValues(alpha: 0.08),
+              shape: BoxShape.circle,
+            ),
+            child: Icon(
+              Icons.event_busy_outlined,
+              color: isDark ? gold : navy,
+              size: 24,
+            ),
           ),
           const SizedBox(height: 12),
           Text(
-            'No events',
+            'No events scheduled for this date.',
             style: TextStyle(
-              fontSize: 16,
+              fontSize: 14.5,
               fontWeight: FontWeight.w700,
-              color: isDark ? Colors.white : Colors.black87,
+              color: isDark ? Colors.white : navy,
             ),
           ),
-          const SizedBox(height: 6),
+          const SizedBox(height: 4),
           const Text(
-            'There are no events scheduled for this date.',
+            'Select another highlighted day or pull down to refresh.',
             textAlign: TextAlign.center,
-            style: TextStyle(color: muted, fontSize: 12),
+            style: TextStyle(
+              color: muted,
+              fontSize: 12,
+              fontWeight: FontWeight.w500,
+            ),
           ),
         ],
       ),
@@ -1016,41 +1034,52 @@ class _CalendarScreenState extends State<CalendarScreen> {
     final isDark = themeController.isDarkMode;
 
     return Container(
-      padding: const EdgeInsets.all(28),
-      decoration: BoxDecoration(
-        color: isDark ? const Color(0xFF1E293B) : Colors.white,
-        borderRadius: BorderRadius.circular(18),
-      ),
+      padding: const EdgeInsets.all(20),
+      decoration: _cardDecoration(isDark),
       child: Column(
         children: [
           const Icon(
             Icons.error_outline_rounded,
-            color: Colors.red,
-            size: 40,
+            color: Colors.redAccent,
+            size: 30,
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 8),
           Text(
             'Unable to load events',
             style: TextStyle(
-              fontSize: 16,
+              fontSize: 14.5,
               fontWeight: FontWeight.w700,
-              color: isDark ? Colors.white : Colors.black87,
+              color: isDark ? Colors.white : navy,
             ),
           ),
-          const SizedBox(height: 6),
+          const SizedBox(height: 4),
           Text(
             _error ?? 'Please try again.',
             textAlign: TextAlign.center,
-            style: const TextStyle(color: muted, fontSize: 12),
+            style: TextStyle(
+              color: isDark ? Colors.white70 : muted,
+              fontSize: 12,
+              fontWeight: FontWeight.w500,
+            ),
           ),
-          const SizedBox(height: 16),
-          FilledButton(
+          const SizedBox(height: 12),
+          ElevatedButton(
             onPressed: _loadCalendar,
-            style: FilledButton.styleFrom(
+            style: ElevatedButton.styleFrom(
               backgroundColor: isDark ? gold : navy,
               foregroundColor: isDark ? navy : Colors.white,
+              elevation: 0,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(10),
+              ),
             ),
-            child: const Text('Try Again'),
+            child: const Text(
+              'Try Again',
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
           ),
         ],
       ),
@@ -1123,9 +1152,9 @@ class _DayLabel extends StatelessWidget {
         child: Text(
           text,
           style: TextStyle(
-            color: isDark ? const Color(0xFF94A3B8) : const Color(0xFF777783),
-            fontSize: 11,
-            fontWeight: FontWeight.w700,
+            color: isDark ? const Color(0xFF94A3B8) : const Color(0xFF64748B),
+            fontSize: 12,
+            fontWeight: FontWeight.w600,
           ),
         ),
       ),
@@ -1163,9 +1192,9 @@ class _RingLegendItem extends StatelessWidget {
         Text(
           label,
           style: TextStyle(
-            color: isDark ? const Color(0xFFCBD5E1) : const Color(0xFF475569),
-            fontSize: 11,
-            fontWeight: FontWeight.bold,
+            color: isDark ? const Color(0xFFCBD5E1) : const Color(0xFF334155),
+            fontSize: 12,
+            fontWeight: FontWeight.w600,
           ),
         ),
       ],

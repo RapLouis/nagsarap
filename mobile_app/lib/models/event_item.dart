@@ -54,13 +54,7 @@ class EventItem {
   List<JsonMap> get days {
     final rawDays = raw['days'];
     if (rawDays is List) {
-      final result = <JsonMap>[];
-      for (final item in rawDays) {
-        if (item is Map) {
-          result.add(JsonMap.from(item));
-        }
-      }
-      return result;
+      return rawDays.whereType().map((item) => JsonMap.from(item)).toList();
     }
     return const [];
   }
@@ -83,119 +77,253 @@ class EventItem {
 
     final rawSlots = targetDay != null ? targetDay['slots'] : raw['slots'];
     if (rawSlots is List) {
-      final result = <JsonMap>[];
-      for (final item in rawSlots) {
-        if (item is Map) {
-          result.add(JsonMap.from(item));
-        }
-      }
-      return result;
+      return rawSlots.whereType().map((item) => JsonMap.from(item)).toList();
     }
     return const [];
   }
 
-  /// Extracts all configured checkpoints (Morning Time-In/Out & Afternoon Time-In/Out)
-  /// across the active day's slots.
+  /// Extracts all configured checkpoints across the active day's slots,
+  /// supporting combined morning/afternoon slots, per-period slots, and top-level keys.
   List<EventCheckpointSlot> get todayCheckpoints {
     final slots = activeSlots;
     final result = <EventCheckpointSlot>[];
 
     for (int i = 0; i < slots.length; i++) {
       final slot = slots[i];
+      final slotIndex =
+          int.tryParse(slot['slot_index']?.toString() ?? '') ?? i;
       final slotLabel = slot['label']?.toString().trim().isNotEmpty == true
           ? slot['label'].toString().trim()
-          : 'Slot ${i + 1}';
+          : 'Slot ${slotIndex + 1}';
 
-      final morningEnabled =
-          slot['morning_enabled'] != false && slot['has_morning'] != false;
-      final afternoonEnabled =
-          slot['afternoon_enabled'] != false && slot['has_afternoon'] != false;
+      final hasCombined = _firstSlotValue(slot, [
+                'morning_time_in_start',
+                'morning_time_out_start',
+                'afternoon_time_in_start',
+                'afternoon_time_out_start',
+              ]) !=
+              null ||
+          slot['morning_enabled'] != null ||
+          slot['afternoon_enabled'] != null;
 
-      if (morningEnabled) {
-        final mInStart = _firstSlotValue(slot, [
-          'morning_time_in_start',
-          'time_in_start',
-        ]);
-        final mInEnd = _firstSlotValue(slot, [
-          'morning_time_in_end',
-          'time_in_end',
-        ]);
-        if (mInStart != null) {
-          result.add(
-            EventCheckpointSlot(
-              slotIndex: i,
-              slotLabel: slotLabel,
-              checkpointKey: 'morning_time_in',
-              type: 'in',
-              label: 'Morning Time-In',
-              startTime: mInStart,
-              endTime: mInEnd ?? mInStart,
-            ),
-          );
+      if (hasCombined) {
+        final morningEnabled =
+            slot['morning_enabled'] != false && slot['has_morning'] != false;
+        final afternoonEnabled = slot['afternoon_enabled'] != false &&
+            slot['has_afternoon'] != false;
+
+        if (morningEnabled) {
+          final mInStart = _firstSlotValue(slot, [
+            'morning_time_in_start',
+            'time_in_start',
+          ]);
+          final mInEnd = _firstSlotValue(slot, [
+            'morning_time_in_end',
+            'time_in_end',
+          ]);
+          if (mInStart != null) {
+            result.add(
+              EventCheckpointSlot(
+                slotIndex: slotIndex,
+                slotLabel: slotLabel,
+                checkpointKey: 'morning_time_in',
+                type: 'in',
+                label: 'Morning Time-In',
+                startTime: mInStart,
+                endTime: mInEnd ?? mInStart,
+              ),
+            );
+          }
+
+          final mOutStart = _firstSlotValue(slot, [
+            'morning_time_out_start',
+            'time_out_start',
+          ]);
+          final mOutEnd = _firstSlotValue(slot, [
+            'morning_time_out_end',
+            'time_out_end',
+          ]);
+          if (mOutStart != null) {
+            result.add(
+              EventCheckpointSlot(
+                slotIndex: slotIndex,
+                slotLabel: slotLabel,
+                checkpointKey: 'morning_time_out',
+                type: 'out',
+                label: 'Morning Time-Out',
+                startTime: mOutStart,
+                endTime: mOutEnd ?? mOutStart,
+              ),
+            );
+          }
         }
 
-        final mOutStart = _firstSlotValue(slot, [
-          'morning_time_out_start',
-          'time_out_start',
-        ]);
-        final mOutEnd = _firstSlotValue(slot, [
-          'morning_time_out_end',
-          'time_out_end',
-        ]);
-        if (mOutStart != null) {
-          result.add(
-            EventCheckpointSlot(
-              slotIndex: i,
-              slotLabel: slotLabel,
-              checkpointKey: 'morning_time_out',
-              type: 'out',
-              label: 'Morning Time-Out',
-              startTime: mOutStart,
-              endTime: mOutEnd ?? mOutStart,
-            ),
-          );
+        if (afternoonEnabled) {
+          final aInStart = _firstSlotValue(slot, ['afternoon_time_in_start']);
+          final aInEnd = _firstSlotValue(slot, ['afternoon_time_in_end']);
+          if (aInStart != null) {
+            result.add(
+              EventCheckpointSlot(
+                slotIndex: slotIndex,
+                slotLabel: slotLabel,
+                checkpointKey: 'afternoon_time_in',
+                type: 'in',
+                label: 'Afternoon Time-In',
+                startTime: aInStart,
+                endTime: aInEnd ?? aInStart,
+              ),
+            );
+          }
+
+          final aOutStart = _firstSlotValue(slot, ['afternoon_time_out_start']);
+          final aOutEnd = _firstSlotValue(slot, ['afternoon_time_out_end']);
+          if (aOutStart != null) {
+            result.add(
+              EventCheckpointSlot(
+                slotIndex: slotIndex,
+                slotLabel: slotLabel,
+                checkpointKey: 'afternoon_time_out',
+                type: 'out',
+                label: 'Afternoon Time-Out',
+                startTime: aOutStart,
+                endTime: aOutEnd ?? aOutStart,
+              ),
+            );
+          }
         }
+        continue;
       }
 
-      if (afternoonEnabled) {
-        final aInStart = _firstSlotValue(slot, ['afternoon_time_in_start']);
-        final aInEnd = _firstSlotValue(slot, ['afternoon_time_in_end']);
-        if (aInStart != null) {
-          result.add(
-            EventCheckpointSlot(
-              slotIndex: i,
-              slotLabel: slotLabel,
-              checkpointKey: 'afternoon_time_in',
-              type: 'in',
-              label: 'Afternoon Time-In',
-              startTime: aInStart,
-              endTime: aInEnd ?? aInStart,
-            ),
-          );
-        }
+      // Per-period slot fallback
+      final periodRaw =
+          (slot['period'] ?? slot['session'] ?? slot['name'] ?? '')
+              .toString()
+              .trim()
+              .toLowerCase();
+      final isMorning = periodRaw == 'morning' || slotIndex == 0;
+      final isAfternoon = periodRaw == 'afternoon' || slotIndex == 1;
 
-        final aOutStart = _firstSlotValue(slot, ['afternoon_time_out_start']);
-        final aOutEnd = _firstSlotValue(slot, ['afternoon_time_out_end']);
-        if (aOutStart != null) {
-          result.add(
-            EventCheckpointSlot(
-              slotIndex: i,
-              slotLabel: slotLabel,
-              checkpointKey: 'afternoon_time_out',
-              type: 'out',
-              label: 'Afternoon Time-Out',
-              startTime: aOutStart,
-              endTime: aOutEnd ?? aOutStart,
-            ),
+      final prefixKey = isMorning
+          ? 'morning'
+          : (isAfternoon ? 'afternoon' : 'slot_$slotIndex');
+      final prefixLabel = isMorning
+          ? 'Morning'
+          : (isAfternoon ? 'Afternoon' : 'Session ${slotIndex + 1}');
+
+      final inStart = _firstSlotValue(slot, [
+            'time_in_start',
+            'time_in_start_time',
+            'time_in_from',
+            'start_time',
+          ]) ??
+          _parseRangePart(
+            _firstSlotValue(slot, ['time_in', 'time_in_window']),
+            first: true,
           );
-        }
+      final inEnd = _firstSlotValue(slot, [
+            'time_in_end',
+            'time_in_end_time',
+            'time_in_to',
+            'time_in_until',
+          ]) ??
+          _parseRangePart(
+            _firstSlotValue(slot, ['time_in', 'time_in_window']),
+            first: false,
+          );
+
+      final outStart = _firstSlotValue(slot, [
+            'time_out_start',
+            'time_out_start_time',
+            'time_out_from',
+          ]) ??
+          _parseRangePart(
+            _firstSlotValue(slot, ['time_out', 'time_out_window']),
+            first: true,
+          );
+      final outEnd = _firstSlotValue(slot, [
+            'time_out_end',
+            'time_out_end_time',
+            'time_out_to',
+            'time_out_until',
+            'end_time',
+          ]) ??
+          _parseRangePart(
+            _firstSlotValue(slot, ['time_out', 'time_out_window']),
+            first: false,
+          );
+
+      if (inStart != null || inEnd != null) {
+        result.add(
+          EventCheckpointSlot(
+            slotIndex: slotIndex,
+            slotLabel: slotLabel,
+            checkpointKey: '${prefixKey}_time_in',
+            type: 'in',
+            label: '$prefixLabel Time-In',
+            startTime: inStart ?? inEnd!,
+            endTime: inEnd ?? inStart!,
+          ),
+        );
+      }
+
+      if (outStart != null || outEnd != null) {
+        result.add(
+          EventCheckpointSlot(
+            slotIndex: slotIndex,
+            slotLabel: slotLabel,
+            checkpointKey: '${prefixKey}_time_out',
+            type: 'out',
+            label: '$prefixLabel Time-Out',
+            startTime: outStart ?? outEnd!,
+            endTime: outEnd ?? outStart!,
+          ),
+        );
       }
     }
+
+    if (result.isNotEmpty) return result;
+
+    // Top-level morning_* / afternoon_* fallback
+    void addTopLevel(int slotIndex, String prefix, String labelPrefix, bool isIn) {
+      final suffix = isIn ? 'time_in' : 'time_out';
+      final key = '${prefix}_$suffix';
+      final start = _firstSlotValue(raw, [
+            '${key}_start',
+            '${key}_start_time',
+            '${key}_from',
+          ]) ??
+          _parseRangePart(_firstSlotValue(raw, [key, '${key}_window']), first: true);
+      final end = _firstSlotValue(raw, [
+            '${key}_end',
+            '${key}_end_time',
+            '${key}_to',
+          ]) ??
+          _parseRangePart(_firstSlotValue(raw, [key, '${key}_window']), first: false);
+
+      if (start != null || end != null) {
+        result.add(
+          EventCheckpointSlot(
+            slotIndex: slotIndex,
+            slotLabel: labelPrefix,
+            checkpointKey: key,
+            type: isIn ? 'in' : 'out',
+            label: '$labelPrefix ${isIn ? 'Time-In' : 'Time-Out'}',
+            startTime: start ?? end!,
+            endTime: end ?? start!,
+          ),
+        );
+      }
+    }
+
+    addTopLevel(0, 'morning', 'Morning', true);
+    addTopLevel(0, 'morning', 'Morning', false);
+    addTopLevel(1, 'afternoon', 'Afternoon', true);
+    addTopLevel(1, 'afternoon', 'Afternoon', false);
 
     return result;
   }
 
-List<JsonMap> get studentAttendances {
+  List<JsonMap> get studentAttendances {
     final rawList = raw['student_attendances'];
     if (rawList is List) {
       return rawList
@@ -240,6 +368,13 @@ List<JsonMap> get studentAttendances {
       }
     }
     return null;
+  }
+
+  String? _parseRangePart(String? rangeStr, {required bool first}) {
+    if (rangeStr == null || !rangeStr.contains(RegExp(r'[-–]'))) return null;
+    final parts = rangeStr.split(RegExp(r'[-–]')).map((s) => s.trim()).toList();
+    if (parts.length < 2) return null;
+    return first ? parts.first : parts.last;
   }
 
   String _toMilitaryTime(String? value, {bool takeLast = false}) {

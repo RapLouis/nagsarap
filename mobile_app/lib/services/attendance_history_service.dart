@@ -6,6 +6,20 @@ import '../models/attendance_history_item.dart';
 import 'api_service.dart';
 import 'offline_storage_service.dart';
 
+class AttendanceHistoryResult {
+  const AttendanceHistoryResult({
+    required this.success,
+    required this.message,
+    this.records = const <AttendanceHistoryItem>[],
+    this.networkUnavailable = false,
+  });
+
+  final bool success;
+  final String message;
+  final List<AttendanceHistoryItem> records;
+  final bool networkUnavailable;
+}
+
 class AttendanceHistoryService {
   AttendanceHistoryService._();
 
@@ -17,23 +31,18 @@ class AttendanceHistoryService {
 
   Future<AttendanceHistoryResult> getHistory() async {
     try {
-      debugPrint(
-        'ATTENDANCE HISTORY REQUEST: ${ApiEndpoints.attendanceHistory}',
-      );
-
       final response = await _api.dio.get(
         ApiEndpoints.attendanceHistory,
         queryParameters: const <String, dynamic>{'limit': 100},
       );
-
-      debugPrint('ATTENDANCE HISTORY RESPONSE: ${response.statusCode}');
 
       final raw = response.data;
 
       if (raw is! Map) {
         return const AttendanceHistoryResult(
           success: false,
-          message: 'The server returned an invalid attendance history response.',
+          message:
+              'The server returned an invalid attendance history response.',
         );
       }
 
@@ -58,12 +67,12 @@ class AttendanceHistoryService {
         );
       }
 
-      final historyMaps = <Map<String, dynamic>>[];
-      final records = <AttendanceHistoryItem>[];
+      final List<JsonMap> historyMaps = <JsonMap>[];
+      final List<AttendanceHistoryItem> records = <AttendanceHistoryItem>[];
 
       for (final item in rawData) {
         if (item is Map) {
-          final map = Map<String, dynamic>.from(item);
+          final JsonMap map = Map<String, dynamic>.from(item);
           historyMaps.add(map);
           try {
             records.add(AttendanceHistoryItem.fromJson(map));
@@ -82,14 +91,15 @@ class AttendanceHistoryService {
         records: records,
       );
     } on DioException catch (exception) {
-      debugPrint('ATTENDANCE HISTORY HTTP ERROR: ${exception.response?.statusCode}');
+      debugPrint(
+        'ATTENDANCE HISTORY HTTP ERROR: ${exception.response?.statusCode}',
+      );
 
       if (exception.response == null) {
         return _loadOfflineHistory();
       }
 
-      final response = exception.response;
-      final statusCode = response?.statusCode;
+      final statusCode = exception.response?.statusCode;
 
       return AttendanceHistoryResult(
         success: false,
@@ -106,11 +116,13 @@ class AttendanceHistoryService {
       final cachedMaps = await _offlineStorage.loadCachedHistory();
       final pendingRecords = await _offlineStorage.getPendingAttendances();
 
-      final combinedMaps = <Map<String, dynamic>>[];
+      final List<JsonMap> combinedMaps = <JsonMap>[];
 
       for (final pending in pendingRecords) {
-        combinedMaps.add({
+        combinedMaps.add(<String, dynamic>{
           'event_id': pending.eventId,
+          'slot_index': pending.slotIndex,
+          'checkpoint_key': pending.checkpointKey,
           'session_type': pending.sessionType,
           'status': 'pending (offline)',
           'attendance_time': pending.attendanceTime,
@@ -122,7 +134,7 @@ class AttendanceHistoryService {
 
       combinedMaps.addAll(cachedMaps);
 
-      final records = <AttendanceHistoryItem>[];
+      final List<AttendanceHistoryItem> records = <AttendanceHistoryItem>[];
       for (final map in combinedMaps) {
         try {
           records.add(AttendanceHistoryItem.fromJson(map));
@@ -135,8 +147,8 @@ class AttendanceHistoryService {
         records: records,
         networkUnavailable: true,
       );
-    } catch (e) {
-      return AttendanceHistoryResult(
+    } catch (_) {
+      return const AttendanceHistoryResult(
         success: false,
         networkUnavailable: true,
         message: 'Unable to load offline attendance history.',
@@ -155,18 +167,4 @@ class AttendanceHistoryService {
     }
     return fallback;
   }
-}
-
-class AttendanceHistoryResult {
-  const AttendanceHistoryResult({
-    required this.success,
-    required this.message,
-    this.records = const <AttendanceHistoryItem>[],
-    this.networkUnavailable = false,
-  });
-
-  final bool success;
-  final String message;
-  final List<AttendanceHistoryItem> records;
-  final bool networkUnavailable;
 }

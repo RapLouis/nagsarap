@@ -1,19 +1,16 @@
-import 'dart:async';
-
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 
 import '../core/api_endpoints.dart';
 import '../models/event_item.dart';
 import 'api_service.dart';
-import 'attendance_service.dart';
-import 'offline_storage_service.dart';
+import 'offline_storage_service.dart' hide JsonMap;
 
 class EventResult {
   const EventResult({
     required this.success,
     required this.message,
-    this.events = const [],
+    this.events = const <EventItem>[],
     this.fromCache = false,
   });
 
@@ -29,23 +26,11 @@ class EventService {
   static final EventService instance = EventService._();
 
   final ApiService _api = ApiService.instance;
-
   final OfflineStorageService _offlineStorage = OfflineStorageService.instance;
-
-  // ===========================================================================
-  // GET EVENTS
-  // ===========================================================================
 
   Future<EventResult> getEvents() async {
     try {
       final response = await _api.dio.get(ApiEndpoints.events);
-
-      if (kDebugMode) {
-        debugPrint('========== EVENTS API ==========');
-        debugPrint('STATUS: ${response.statusCode}');
-        debugPrint('DATA: ${response.data}');
-        debugPrint('================================');
-      }
 
       if (response.statusCode == 401) {
         return const EventResult(
@@ -85,14 +70,12 @@ class EventService {
       final rawEvents = responseMap['data'];
 
       if (rawEvents == null) {
-        await _offlineStorage.cacheEvents(<Map<String, dynamic>>[]);
-
-        unawaited(AttendanceService.instance.syncPendingAttendances());
-
+        const List<JsonMap> emptyEvents = <JsonMap>[];
+        await _offlineStorage.cacheEvents(emptyEvents);
         return const EventResult(
           success: true,
           message: 'No events available.',
-          events: [],
+          events: <EventItem>[],
         );
       }
 
@@ -103,7 +86,7 @@ class EventService {
         );
       }
 
-      final eventMaps = <Map<String, dynamic>>[];
+      final List<JsonMap> eventMaps = <JsonMap>[];
 
       for (final item in rawEvents) {
         if (item is Map) {
@@ -115,26 +98,6 @@ class EventService {
 
       final events = _parseEvents(eventMaps);
 
-      if (kDebugMode) {
-        debugPrint('PARSED EVENTS: ${events.length}');
-
-        for (final event in events) {
-          debugPrint(
-            'EVENT ${event.id}: '
-            '${event.name} | '
-            '${event.normalizedDate} | '
-            'today=${event.isToday} | '
-            'active=${event.isActive}',
-          );
-        }
-      }
-
-      /*
-       * Do not delay the dashboard while old
-       * pending records synchronize.
-       */
-      unawaited(AttendanceService.instance.syncPendingAttendances());
-
       return EventResult(
         success: true,
         message: 'Events loaded successfully.',
@@ -142,9 +105,7 @@ class EventService {
       );
     } on DioException catch (exception) {
       if (kDebugMode) {
-        debugPrint('EVENT DIO ERROR');
-        debugPrint('STATUS: ${exception.response?.statusCode}');
-        debugPrint('DATA: ${exception.response?.data}');
+        debugPrint('EVENT DIO ERROR: ${exception.response?.statusCode}');
       }
 
       if (exception.response?.statusCode == 401) {
@@ -154,12 +115,6 @@ class EventService {
         );
       }
 
-      /*
-       * Only use the offline cache when
-       * Laravel genuinely cannot be reached.
-       *
-       * We do not hide real 4xx/5xx responses.
-       */
       if (exception.response == null) {
         return _loadOfflineEvents();
       }
@@ -184,10 +139,6 @@ class EventService {
     }
   }
 
-  // ===========================================================================
-  // OFFLINE EVENTS
-  // ===========================================================================
-
   Future<EventResult> _loadOfflineEvents() async {
     final cached = await _offlineStorage.loadCachedEvents();
 
@@ -209,39 +160,21 @@ class EventService {
     );
   }
 
-  // ===========================================================================
-  // PARSE
-  // ===========================================================================
-
-  List<EventItem> _parseEvents(List<Map<String, dynamic>> rawEvents) {
-    final events = <EventItem>[];
-
-    for (final map in rawEvents) {
-      events.add(EventItem.fromJson(map));
-    }
+  List<EventItem> _parseEvents(List<JsonMap> rawEvents) {
+    final events = rawEvents.map(EventItem.fromJson).toList();
 
     events.sort((EventItem first, EventItem second) {
       final firstDate = first.date;
-
       final secondDate = second.date;
 
       if (firstDate == null && secondDate == null) {
         return first.startTime.compareTo(second.startTime);
       }
-
-      if (firstDate == null) {
-        return 1;
-      }
-
-      if (secondDate == null) {
-        return -1;
-      }
+      if (firstDate == null) return 1;
+      if (secondDate == null) return -1;
 
       final dateComparison = firstDate.compareTo(secondDate);
-
-      if (dateComparison != 0) {
-        return dateComparison;
-      }
+      if (dateComparison != 0) return dateComparison;
 
       return first.startTime.compareTo(second.startTime);
     });

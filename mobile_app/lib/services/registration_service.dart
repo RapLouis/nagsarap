@@ -7,6 +7,7 @@ import '../core/api_config.dart';
 import '../core/api_endpoints.dart';
 import '../models/liveness_challenge.dart';
 import 'api_service.dart';
+import 'auth_service.dart';
 import 'image_compress_service.dart';
 
 class LivenessChallengeResult {
@@ -236,6 +237,10 @@ class RegistrationService {
 
       if (token != null && token.isNotEmpty) {
         await _api.saveToken(token);
+        await AuthService.instance.saveOfflineSession(
+          user: _asMap(data['user']),
+          student: _asMap(data['student']),
+        );
       }
 
       final success =
