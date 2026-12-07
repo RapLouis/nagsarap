@@ -329,7 +329,7 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
       padding: const EdgeInsets.fromLTRB(16, 18, 16, 110),
       children: [
         _buildSectionHeader(isDark),
-        const SizedBox(height: 12),
+        const SizedBox(height: 14),
         _buildSegmentedFilter(isDark),
         const SizedBox(height: 16),
         if (filtered.isEmpty)
@@ -347,20 +347,20 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
         Row(
           children: [
             Container(
-              width: 4,
-              height: 16,
+              width: 4.5,
+              height: 20,
               decoration: BoxDecoration(
                 color: gold,
-                borderRadius: BorderRadius.circular(2),
+                borderRadius: BorderRadius.circular(2.5),
               ),
             ),
-            const SizedBox(width: 8),
+            const SizedBox(width: 10),
             Text(
               'Notifications',
               style: TextStyle(
-                fontSize: 15.5,
-                fontWeight: FontWeight.w700,
-                letterSpacing: -0.2,
+                fontSize: 19,
+                fontWeight: FontWeight.w800,
+                letterSpacing: -0.3,
                 color: isDark ? Colors.white : navy,
               ),
             ),

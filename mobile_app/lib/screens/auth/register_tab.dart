@@ -14,7 +14,6 @@ import 'package:permission_handler/permission_handler.dart';
 
 import '../../core/app_colors.dart';
 import '../../services/registration_service.dart';
-import '../../widgets/app_dialog.dart';
 import 'registration_face_verification_screen.dart';
 
 // ============================================================================
@@ -220,6 +219,32 @@ class RegistrationDraftCache {
   }
 }
 
+// ============================================================================
+// STRUCTURED ERROR DETAILS MODEL
+// ============================================================================
+
+class _StructuredErrorInfo {
+  final String category;
+  final String title;
+  final String summary;
+  final String? enteredLabel;
+  final String? enteredValue;
+  final List<String> steps;
+  final String primaryButtonText;
+  final IconData icon;
+
+  const _StructuredErrorInfo({
+    required this.category,
+    required this.title,
+    required this.summary,
+    this.enteredLabel,
+    this.enteredValue,
+    required this.steps,
+    this.primaryButtonText = 'Review & Fix',
+    this.icon = Icons.error_outline_rounded,
+  });
+}
+
 class RegisterTab extends StatefulWidget {
   const RegisterTab({super.key});
 
@@ -236,6 +261,11 @@ class _RegisterTabState extends State<RegisterTab> with WidgetsBindingObserver {
   final emailController = TextEditingController();
   final passwordController = TextEditingController();
   final confirmPasswordController = TextEditingController();
+
+  final FocusNode _surnameFocus = FocusNode();
+  final FocusNode _firstNameFocus = FocusNode();
+  final FocusNode _middleNameFocus = FocusNode();
+  final FocusNode _extensionFocus = FocusNode();
 
   XFile? profilePhoto;
   XFile? form5;
@@ -255,7 +285,82 @@ class _RegisterTabState extends State<RegisterTab> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _attachTitleCaseFocus(_surnameFocus, surnameController);
+    _attachTitleCaseFocus(_firstNameFocus, firstNameController);
+    _attachTitleCaseFocus(_middleNameFocus, middleNameController);
+    _attachTitleCaseFocus(
+      _extensionFocus,
+      extensionController,
+      isExtension: true,
+    );
     _restoreDraft();
+  }
+
+  void _attachTitleCaseFocus(
+    FocusNode node,
+    TextEditingController controller, {
+    bool isExtension = false,
+  }) {
+    node.addListener(() {
+      if (!node.hasFocus) {
+        final formatted = isExtension
+            ? _formatExtension(controller.text)
+            : _toTitleCase(controller.text);
+        if (formatted != controller.text) {
+          controller.value = TextEditingValue(
+            text: formatted,
+            selection: TextSelection.collapsed(offset: formatted.length),
+          );
+          if (mounted) setState(() {});
+          _scheduleDraftSave();
+        }
+      }
+    });
+  }
+
+  String _toTitleCase(String input) {
+    final trimmed = input.trim().replaceAll(RegExp(r'\s+'), ' ');
+    if (trimmed.isEmpty) return '';
+
+    return trimmed.split(' ').map((word) {
+      if (word.isEmpty) return word;
+      return word.split('-').map((part) {
+        if (part.isEmpty) return part;
+        return part[0].toUpperCase() + part.substring(1).toLowerCase();
+      }).join('-');
+    }).join(' ');
+  }
+
+  String _formatExtension(String input) {
+    final trimmed = input.trim().replaceAll(RegExp(r'\s+'), ' ');
+    if (trimmed.isEmpty) return '';
+
+    final normalized = trimmed.replaceAll('.', '').toUpperCase();
+    const romanNumerals = {'II', 'III', 'IV', 'V', 'VI'};
+    if (romanNumerals.contains(normalized)) {
+      return normalized;
+    }
+    if (normalized == 'JR') return 'Jr.';
+    if (normalized == 'SR') return 'Sr.';
+
+    return _toTitleCase(trimmed);
+  }
+
+  void _normalizeAllNameFields() {
+    surnameController.text = _toTitleCase(surnameController.text);
+    firstNameController.text = _toTitleCase(firstNameController.text);
+    middleNameController.text = _toTitleCase(middleNameController.text);
+    extensionController.text = _formatExtension(extensionController.text);
+  }
+
+  String get _formattedFullName {
+    final parts = <String>[
+      firstNameController.text.trim(),
+      middleNameController.text.trim(),
+      surnameController.text.trim(),
+      extensionController.text.trim(),
+    ].where((p) => p.isNotEmpty).toList();
+    return parts.join(' ');
   }
 
   @override
@@ -271,10 +376,10 @@ class _RegisterTabState extends State<RegisterTab> with WidgetsBindingObserver {
     if (draft == null || !mounted) return;
 
     studentNumberController.text = draft.studentNumber;
-    surnameController.text = draft.surname;
-    firstNameController.text = draft.firstName;
-    middleNameController.text = draft.middleName;
-    extensionController.text = draft.extension;
+    surnameController.text = _toTitleCase(draft.surname);
+    firstNameController.text = _toTitleCase(draft.firstName);
+    middleNameController.text = _toTitleCase(draft.middleName);
+    extensionController.text = _formatExtension(draft.extension);
     emailController.text = draft.email;
 
     XFile? restoredPhoto;
@@ -338,6 +443,11 @@ class _RegisterTabState extends State<RegisterTab> with WidgetsBindingObserver {
     _draftDebounce?.cancel();
     unawaited(_persistDraftNow());
 
+    _surnameFocus.dispose();
+    _firstNameFocus.dispose();
+    _middleNameFocus.dispose();
+    _extensionFocus.dispose();
+
     studentNumberController.dispose();
     surnameController.dispose();
     firstNameController.dispose();
@@ -361,17 +471,17 @@ class _RegisterTabState extends State<RegisterTab> with WidgetsBindingObserver {
       builder: (dialogContext) {
         return Dialog(
           shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(24),
+            borderRadius: BorderRadius.circular(22),
           ),
           backgroundColor: Colors.white,
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 28),
+            padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 24),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
                 Container(
-                  width: 60,
-                  height: 60,
+                  width: 56,
+                  height: 56,
                   decoration: const BoxDecoration(
                     color: Color(0xFFEFF6FF),
                     shape: BoxShape.circle,
@@ -379,26 +489,26 @@ class _RegisterTabState extends State<RegisterTab> with WidgetsBindingObserver {
                   child: const Icon(
                     Icons.camera_front_rounded,
                     color: AppColors.navy,
-                    size: 32,
+                    size: 28,
                   ),
                 ),
-                const SizedBox(height: 18),
+                const SizedBox(height: 16),
                 const Text(
-                  'Profile Photo Instructions',
+                  'Live Reference Photo',
                   textAlign: TextAlign.center,
                   style: TextStyle(
-                    fontSize: 19,
+                    fontSize: 18,
                     fontWeight: FontWeight.w800,
                     color: AppColors.navy,
                   ),
                 ),
-                const SizedBox(height: 12),
+                const SizedBox(height: 8),
                 const Text(
-                  'To register your account, you must take a live reference photo of your face using your camera.',
+                  'Your live photo is used to verify your identity during attendance check-ins.',
                   textAlign: TextAlign.center,
                   style: TextStyle(
-                    fontSize: 13,
-                    color: Colors.black87,
+                    fontSize: 12.5,
+                    color: Color(0xFF475569),
                     height: 1.4,
                   ),
                 ),
@@ -414,57 +524,63 @@ class _RegisterTabState extends State<RegisterTab> with WidgetsBindingObserver {
                     children: [
                       _InstructionRow(
                         icon: Icons.light_mode_outlined,
-                        text: 'Ensure your face is brightly and evenly lit.',
+                        text: 'Stand in bright, even lighting.',
                       ),
                       SizedBox(height: 8),
                       _InstructionRow(
                         icon: Icons.face_retouching_natural_outlined,
-                        text: 'Remove hats, heavy glasses, or face coverings.',
+                        text: 'Remove caps, sunglasses, or masks.',
                       ),
                       SizedBox(height: 8),
                       _InstructionRow(
                         icon: Icons.center_focus_strong_outlined,
-                        text: 'Keep your face centered inside the circle.',
+                        text: 'Look straight ahead inside the frame.',
                       ),
                     ],
                   ),
                 ),
-                const SizedBox(height: 22),
+                const SizedBox(height: 20),
                 Row(
                   children: [
                     Expanded(
-                      child: TextButton(
+                      child: OutlinedButton(
                         onPressed: () => Navigator.of(dialogContext).pop(false),
-                        style: TextButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(vertical: 14),
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(vertical: 13),
+                          side: const BorderSide(color: Color(0xFFCBD5E1)),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
                         ),
                         child: const Text(
                           'Cancel',
                           style: TextStyle(
-                            color: Colors.grey,
-                            fontWeight: FontWeight.bold,
+                            color: Color(0xFF475569),
+                            fontWeight: FontWeight.w700,
+                            fontSize: 13,
                           ),
                         ),
                       ),
                     ),
-                    const SizedBox(width: 12),
+                    const SizedBox(width: 10),
                     Expanded(
                       flex: 2,
                       child: ElevatedButton(
                         onPressed: () => Navigator.of(dialogContext).pop(true),
                         style: ElevatedButton.styleFrom(
                           backgroundColor: AppColors.navy,
-                          padding: const EdgeInsets.symmetric(vertical: 14),
+                          elevation: 0,
+                          padding: const EdgeInsets.symmetric(vertical: 13),
                           shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(16),
+                            borderRadius: BorderRadius.circular(12),
                           ),
                         ),
                         child: const Text(
-                          'Allow Camera & Continue',
+                          'Open Camera',
                           style: TextStyle(
                             color: Colors.white,
-                            fontWeight: FontWeight.bold,
-                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            fontSize: 13,
                           ),
                         ),
                       ),
@@ -484,10 +600,19 @@ class _RegisterTabState extends State<RegisterTab> with WidgetsBindingObserver {
     if (!mounted) return;
 
     if (!cameraStatus.isGranted) {
-      await showSimpleError(
-        title: 'Camera Permission Required',
-        message:
-            'Camera access is required to take your live profile photo. Please enable camera permission in your settings.',
+      await showCleanErrorDialog(
+        const _StructuredErrorInfo(
+          category: 'PERMISSION REQUIRED',
+          title: 'Camera Access Disabled',
+          summary:
+              'Camera access is needed to capture your live reference photo for biometric verification.',
+          steps: [
+            'Open your device Settings and locate this app.',
+            'Enable Camera permission, then return and tap Select again.',
+          ],
+          primaryButtonText: 'Got It',
+          icon: Icons.no_photography_outlined,
+        ),
       );
       return;
     }
@@ -533,17 +658,19 @@ class _RegisterTabState extends State<RegisterTab> with WidgetsBindingObserver {
 
       if (!mounted) return;
 
-      await showDialog<void>(
-        context: context,
-        builder: (dialogContext) {
-          return AppDialog(
-            type: AppDialogType.error,
-            title: 'Photo Not Accepted',
-            message: result.message,
-            primaryText: 'Retake Photo',
-            primaryAction: () => Navigator.of(dialogContext).pop(),
-          );
-        },
+      await showCleanErrorDialog(
+        _StructuredErrorInfo(
+          category: 'PHOTO VERIFICATION',
+          title: 'Reference Photo Not Accepted',
+          summary: result.message,
+          steps: const [
+            'Move to a brightly and evenly lit area without harsh backlight.',
+            'Remove hats, face masks, or tinted glasses.',
+            'Keep your face centered and look directly at the camera.',
+          ],
+          primaryButtonText: 'Retake Photo',
+          icon: Icons.face_retouching_off_outlined,
+        ),
       );
     } catch (e) {
       debugPrint('Reference photo error: $e');
@@ -555,10 +682,19 @@ class _RegisterTabState extends State<RegisterTab> with WidgetsBindingObserver {
         photoValidationMessage = 'Unable to process captured photo.';
       });
 
-      await showSimpleError(
-        title: 'Photo Error',
-        message:
-            'Unable to process the captured photo. Please try retaking the image.',
+      await showCleanErrorDialog(
+        const _StructuredErrorInfo(
+          category: 'CAMERA ERROR',
+          title: 'Unable to Process Photo',
+          summary:
+              'The captured image could not be processed for face verification.',
+          steps: [
+            'Ensure your camera lens is clean and unobstructed.',
+            'Tap Retake Photo and hold steady until the frame locks.',
+          ],
+          primaryButtonText: 'Retake Photo',
+          icon: Icons.broken_image_outlined,
+        ),
       );
     } finally {
       if (mounted) {
@@ -599,17 +735,36 @@ class _RegisterTabState extends State<RegisterTab> with WidgetsBindingObserver {
 
       final int fileSize = await selectedFile.length();
       if (fileSize > 10 * 1024 * 1024) {
-        await showSimpleError(
-          title: 'File Too Large',
-          message: 'Your Form 5 must not exceed 10 MB.',
+        await showCleanErrorDialog(
+          const _StructuredErrorInfo(
+            category: 'FILE SIZE LIMIT',
+            title: 'Form 5 Exceeds 10 MB',
+            summary:
+                'The selected PDF file is larger than the 10 MB maximum upload limit.',
+            steps: [
+              'Download the original digital PDF directly from your student portal instead of scanning at high DPI.',
+              'Or compress the PDF below 10 MB and upload it again.',
+            ],
+            primaryButtonText: 'Choose Another PDF',
+            icon: Icons.picture_as_pdf_outlined,
+          ),
         );
         return;
       }
 
       if (!selectedFile.name.toLowerCase().endsWith('.pdf')) {
-        await showSimpleError(
-          title: 'Invalid Form 5',
-          message: 'Please select a PDF copy of your Form 5.',
+        await showCleanErrorDialog(
+          const _StructuredErrorInfo(
+            category: 'INVALID FILE FORMAT',
+            title: 'PDF Document Required',
+            summary:
+                'Only official PDF copies of your Form 5 are accepted for automated verification.',
+            steps: [
+              'Select a file ending in .pdf (images or Word documents are not accepted).',
+            ],
+            primaryButtonText: 'Choose PDF File',
+            icon: Icons.description_outlined,
+          ),
         );
         return;
       }
@@ -628,9 +783,18 @@ class _RegisterTabState extends State<RegisterTab> with WidgetsBindingObserver {
       await _persistDraftNow();
     } catch (e) {
       debugPrint('Form 5 error: $e');
-      await showSimpleError(
-        title: 'Unable to Select File',
-        message: 'The Form 5 could not be loaded.',
+      await showCleanErrorDialog(
+        const _StructuredErrorInfo(
+          category: 'FILE ACCESS ERROR',
+          title: 'Unable to Open File',
+          summary: 'The selected Form 5 document could not be read.',
+          steps: [
+            'Make sure the file is saved locally on your device storage.',
+            'Try selecting the PDF again.',
+          ],
+          primaryButtonText: 'Okay',
+          icon: Icons.folder_off_outlined,
+        ),
       );
     }
   }
@@ -644,11 +808,24 @@ class _RegisterTabState extends State<RegisterTab> with WidgetsBindingObserver {
     _scheduleDraftSave();
   }
 
+  // Password validation rules
   bool get hasMinimumLength => passwordController.text.length >= 12;
+  bool get hasUppercase => RegExp(r'[A-Z]').hasMatch(passwordController.text);
   bool get hasNumber => RegExp(r'[0-9]').hasMatch(passwordController.text);
   bool get hasSpecialCharacter =>
-      RegExp(r'''[!@#$%^&*(),.?":{}|<>_\-+=/\\[\]]''')
+      RegExp(r'''[!@#$%^&*(),.?":{}|<>_\-+=/\\[\]~`';]''')
           .hasMatch(passwordController.text);
+
+  int get _passedPasswordRulesCount => [
+        hasMinimumLength,
+        hasUppercase,
+        hasNumber,
+        hasSpecialCharacter,
+      ].where((passed) => passed).length;
+
+  bool get isPasswordValid =>
+      hasMinimumLength && hasUppercase && hasNumber && hasSpecialCharacter;
+
   bool get passwordsMatch =>
       passwordController.text.isNotEmpty &&
       passwordController.text == confirmPasswordController.text;
@@ -662,9 +839,7 @@ class _RegisterTabState extends State<RegisterTab> with WidgetsBindingObserver {
       firstNameController.text.trim().isNotEmpty &&
       surnameController.text.trim().isNotEmpty &&
       validEmail &&
-      hasMinimumLength &&
-      hasNumber &&
-      hasSpecialCharacter &&
+      isPasswordValid &&
       passwordsMatch &&
       profilePhoto != null &&
       facePhotoValid &&
@@ -672,7 +847,334 @@ class _RegisterTabState extends State<RegisterTab> with WidgetsBindingObserver {
       !validatingPhoto &&
       !registering;
 
+  _StructuredErrorInfo _buildRegistrationErrorInfo(String rawMessage) {
+    final clean = rawMessage.trim();
+    final lower = clean.toLowerCase();
+
+    if (lower.contains('email') &&
+        (lower.contains('taken') ||
+            lower.contains('already') ||
+            lower.contains('exists') ||
+            lower.contains('registered'))) {
+      return _StructuredErrorInfo(
+        category: 'DUPLICATE EMAIL',
+        title: 'Email Already Registered',
+        summary: 'An account is already associated with this email address.',
+        enteredLabel: 'Entered Email',
+        enteredValue: emailController.text.trim(),
+        steps: const [
+          'Switch to the Log in tab if you already registered with this email.',
+          'Or enter a different active email address you have not used yet.',
+        ],
+        primaryButtonText: 'Change Email',
+        icon: Icons.mark_email_unread_outlined,
+      );
+    }
+
+    if (lower.contains('student') &&
+        (lower.contains('taken') ||
+            lower.contains('already') ||
+            lower.contains('exists') ||
+            lower.contains('registered'))) {
+      return _StructuredErrorInfo(
+        category: 'DUPLICATE STUDENT ID',
+        title: 'Student Number Already Registered',
+        summary:
+            'This student number is already linked to an existing account.',
+        enteredLabel: 'Student Number',
+        enteredValue: studentNumberController.text.trim(),
+        steps: const [
+          'Go to the Log in tab to sign in to your existing account.',
+          'Double-check your student number if you believe you made a typo.',
+        ],
+        primaryButtonText: 'Check Student Number',
+        icon: Icons.badge_outlined,
+      );
+    }
+
+    if (lower.contains('form 5') ||
+        lower.contains('form5') ||
+        lower.contains('name') && lower.contains('match')) {
+      return _StructuredErrorInfo(
+        category: 'FORM 5 VERIFICATION',
+        title: 'Form 5 Details Did Not Match',
+        summary: clean,
+        enteredLabel: 'Name Entered on Form',
+        enteredValue: _formattedFullName,
+        steps: const [
+          'Check that your Surname, First Name, Middle Name, and Extension match your Form 5 exactly.',
+          'Make sure the uploaded PDF is your current semester Form 5 and not a scanned photo.',
+        ],
+        primaryButtonText: 'Edit Name / Form 5',
+        icon: Icons.fact_check_outlined,
+      );
+    }
+
+    if (lower.contains('network') ||
+        lower.contains('connect') ||
+        lower.contains('timeout') ||
+        lower.contains('socket')) {
+      return const _StructuredErrorInfo(
+        category: 'CONNECTION ISSUE',
+        title: 'Unable to Reach Server',
+        summary:
+            'Your registration could not be submitted due to a network interruption.',
+        steps: [
+          'Verify that your Wi-Fi or mobile data connection is active.',
+          'Wait a moment and tap Try Again — your form inputs are saved.',
+        ],
+        primaryButtonText: 'Try Again',
+        icon: Icons.wifi_off_rounded,
+      );
+    }
+
+    return _StructuredErrorInfo(
+      category: 'REGISTRATION NOTICE',
+      title: 'Unable to Complete Registration',
+      summary: clean.isNotEmpty
+          ? clean
+          : 'Please review your submitted information and try again.',
+      steps: const [
+        'Verify that your student number, full name, and email are accurate.',
+        'Ensure both your live reference photo and Form 5 PDF are properly attached.',
+      ],
+      primaryButtonText: 'Review Form',
+      icon: Icons.error_outline_rounded,
+    );
+  }
+
+  Future<void> showCleanErrorDialog(_StructuredErrorInfo info) async {
+    if (!mounted) return;
+
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: true,
+      builder: (dialogContext) {
+        return Dialog(
+          backgroundColor: Colors.white,
+          elevation: 16,
+          insetPadding:
+              const EdgeInsets.symmetric(horizontal: 22, vertical: 24),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(20),
+            side: const BorderSide(color: Color(0xFFE2E8F0)),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 20, 20, 18),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 9,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFFEE2E2),
+                        borderRadius: BorderRadius.circular(7),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            info.icon,
+                            size: 13,
+                            color: const Color(0xFFB91C1C),
+                          ),
+                          const SizedBox(width: 5),
+                          Text(
+                            info.category,
+                            style: const TextStyle(
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w800,
+                              letterSpacing: 0.4,
+                              color: Color(0xFFB91C1C),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const Spacer(),
+                    InkWell(
+                      onTap: () => Navigator.of(dialogContext).pop(),
+                      borderRadius: BorderRadius.circular(20),
+                      child: Container(
+                        padding: const EdgeInsets.all(5),
+                        decoration: const BoxDecoration(
+                          color: Color(0xFFF1F5F9),
+                          shape: BoxShape.circle,
+                        ),
+                        child: const Icon(
+                          Icons.close_rounded,
+                          size: 17,
+                          color: Color(0xFF64748B),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                Text(
+                  info.title,
+                  style: const TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: -0.3,
+                    height: 1.25,
+                    color: AppColors.navy,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  info.summary,
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w500,
+                    height: 1.45,
+                    color: Color(0xFF475569),
+                  ),
+                ),
+                if (info.enteredLabel != null &&
+                    info.enteredValue != null &&
+                    info.enteredValue!.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 9,
+                    ),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFFFFBEB),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: const Color(0xFFFDE68A)),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          info.enteredLabel!,
+                          style: const TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w700,
+                            color: Color(0xFF92400E),
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          info.enteredValue!,
+                          style: const TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                            color: Color(0xFF78350F),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+                if (info.steps.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFF8FAFC),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: const Color(0xFFE2E8F0)),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          'How to resolve',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w800,
+                            letterSpacing: 0.2,
+                            color: AppColors.navy,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        for (int i = 0; i < info.steps.length; i++) ...[
+                          Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Container(
+                                width: 17,
+                                height: 17,
+                                margin: const EdgeInsets.only(top: 1),
+                                alignment: Alignment.center,
+                                decoration: BoxDecoration(
+                                  color: AppColors.navy.withValues(alpha: 0.10),
+                                  shape: BoxShape.circle,
+                                ),
+                                child: Text(
+                                  '${i + 1}',
+                                  style: const TextStyle(
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w800,
+                                    color: AppColors.navy,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  info.steps[i],
+                                  style: const TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w500,
+                                    height: 1.4,
+                                    color: Color(0xFF334155),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          if (i < info.steps.length - 1)
+                            const SizedBox(height: 7),
+                        ],
+                      ],
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 18),
+                SizedBox(
+                  width: double.infinity,
+                  height: 45,
+                  child: ElevatedButton(
+                    onPressed: () => Navigator.of(dialogContext).pop(),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: AppColors.navy,
+                      foregroundColor: Colors.white,
+                      elevation: 0,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                    ),
+                    child: Text(
+                      info.primaryButtonText,
+                      style: const TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
   Future<void> submitRegistration() async {
+    _normalizeAllNameFields();
     if (!canRegister || registering) return;
 
     final selectedPhoto = profilePhoto;
@@ -702,9 +1204,8 @@ class _RegisterTabState extends State<RegisterTab> with WidgetsBindingObserver {
       if (!mounted) return;
 
       if (!result.success) {
-        await showSimpleError(
-          title: 'Registration Failed',
-          message: result.message,
+        await showCleanErrorDialog(
+          _buildRegistrationErrorInfo(result.message),
         );
         return;
       }
@@ -725,10 +1226,10 @@ class _RegisterTabState extends State<RegisterTab> with WidgetsBindingObserver {
     } catch (e) {
       debugPrint('Registration exception: $e');
       if (!mounted) return;
-      await showSimpleError(
-        title: 'Registration Error',
-        message:
-            'An error occurred during submission. Please check your network connection.',
+      await showCleanErrorDialog(
+        _buildRegistrationErrorInfo(
+          'An error occurred during submission. Please check your network connection.',
+        ),
       );
     } finally {
       if (mounted) {
@@ -739,38 +1240,285 @@ class _RegisterTabState extends State<RegisterTab> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> showSimpleError({
+  Widget _buildSectionCard({
     required String title,
-    required String message,
-  }) async {
-    if (!mounted) return;
-    await showDialog<void>(
-      context: context,
-      builder: (dialogContext) {
-        return AppDialog(
-          type: AppDialogType.error,
-          title: title,
-          message: message,
-          primaryText: 'Okay',
-          primaryAction: () => Navigator.of(dialogContext).pop(),
-        );
-      },
+    required String subtitle,
+    required IconData icon,
+    required List<Widget> children,
+  }) {
+    return Container(
+      padding: const EdgeInsets.all(18),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: const Color(0xFFE2E8F0)),
+        boxShadow: const [
+          BoxShadow(
+            color: Color(0x080F172A),
+            blurRadius: 12,
+            offset: Offset(0, 4),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 34,
+                height: 34,
+                decoration: BoxDecoration(
+                  color: const Color(0xFFF1F5F9),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Icon(icon, size: 18, color: AppColors.navy),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      style: const TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w800,
+                        color: AppColors.navy,
+                        letterSpacing: -0.2,
+                      ),
+                    ),
+                    Text(
+                      subtitle,
+                      style: const TextStyle(
+                        fontSize: 11,
+                        color: AppColors.textMuted,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 14),
+            child: Divider(height: 1, color: Color(0xFFF1F5F9)),
+          ),
+          ...children,
+        ],
+      ),
     );
   }
 
-  Widget _buildRoundedInputField({
+  Widget _buildInputField({
     required String label,
     required String hint,
     required TextEditingController controller,
+    FocusNode? focusNode,
     bool isRequired = false,
     TextInputType keyboardType = TextInputType.text,
     TextInputAction textInputAction = TextInputAction.next,
+    TextCapitalization textCapitalization = TextCapitalization.none,
     List<TextInputFormatter>? inputFormatters,
     bool obscureText = false,
     Widget? prefixIcon,
     Widget? suffixIcon,
     String? helperText,
+    String? errorText,
     ValueChanged<String>? onChanged,
+  }) {
+    final bool hasError = errorText != null && errorText.isNotEmpty;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        RichText(
+          text: TextSpan(
+            text: label,
+            style: const TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w700,
+              color: Color(0xFF1E293B),
+            ),
+            children: isRequired
+                ? const <InlineSpan>[
+                    TextSpan(
+                      text: ' *',
+                      style: TextStyle(
+                        color: Color(0xFFDC2626),
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ]
+                : const <InlineSpan>[],
+          ),
+        ),
+        const SizedBox(height: 6),
+        TextField(
+          controller: controller,
+          focusNode: focusNode,
+          keyboardType: keyboardType,
+          textInputAction: textInputAction,
+          textCapitalization: textCapitalization,
+          inputFormatters: inputFormatters,
+          obscureText: obscureText,
+          onChanged: onChanged,
+          style: const TextStyle(
+            fontSize: 13.5,
+            fontWeight: FontWeight.w500,
+            color: Color(0xFF0F172A),
+          ),
+          decoration: InputDecoration(
+            hintText: hint,
+            hintStyle: const TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w400,
+              color: Color(0xFF94A3B8),
+            ),
+            prefixIcon: prefixIcon,
+            suffixIcon: suffixIcon,
+            isDense: true,
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 14,
+              vertical: 13,
+            ),
+            filled: true,
+            fillColor: const Color(0xFFF8FAFC),
+            enabledBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(12),
+              borderSide: BorderSide(
+                color: hasError
+                    ? const Color(0xFFEF4444)
+                    : const Color(0xFFCBD5E1),
+                width: 1.1,
+              ),
+            ),
+            focusedBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(12),
+              borderSide: BorderSide(
+                color: hasError ? const Color(0xFFEF4444) : AppColors.navy,
+                width: 1.6,
+              ),
+            ),
+          ),
+        ),
+        if (hasError) ...[
+          const SizedBox(height: 5),
+          Row(
+            children: [
+              const Icon(
+                Icons.error_outline_rounded,
+                size: 13,
+                color: Color(0xFFDC2626),
+              ),
+              const SizedBox(width: 4),
+              Expanded(
+                child: Text(
+                  errorText,
+                  style: const TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w500,
+                    color: Color(0xFFDC2626),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ] else if (helperText != null) ...[
+          const SizedBox(height: 5),
+          Text(
+            helperText,
+            style: const TextStyle(
+              fontSize: 11,
+              color: AppColors.textMuted,
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildPasswordRulesCard() {
+    final int passed = _passedPasswordRulesCount;
+    final bool allPassed = passed == 4;
+
+    return Container(
+      padding: const EdgeInsets.all(13),
+      decoration: BoxDecoration(
+        color: allPassed ? const Color(0xFFF0FDF4) : const Color(0xFFF8FAFC),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: allPassed ? const Color(0xFFBBF7D0) : const Color(0xFFE2E8F0),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text(
+                'Password Requirements',
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w800,
+                  color: allPassed ? const Color(0xFF15803D) : AppColors.navy,
+                ),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                decoration: BoxDecoration(
+                  color: allPassed
+                      ? const Color(0xFFDCFCE7)
+                      : const Color(0xFFE2E8F0),
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  '$passed of 4 met',
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w700,
+                    color: allPassed
+                        ? const Color(0xFF15803D)
+                        : const Color(0xFF475569),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          _PasswordRequirement(
+            passed: hasMinimumLength,
+            text: 'At least 12 characters long',
+          ),
+          _PasswordRequirement(
+            passed: hasUppercase,
+            text: 'At least 1 uppercase letter (A–Z)',
+          ),
+          _PasswordRequirement(
+            passed: hasNumber,
+            text: 'At least 1 number (0–9)',
+          ),
+          _PasswordRequirement(
+            passed: hasSpecialCharacter,
+            text: 'At least 1 special character (!@#\$%^&*)',
+            isLast: true,
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildUploadTile({
+    required String label,
+    required String title,
+    required String subtitle,
+    required IconData defaultIcon,
+    required bool isComplete,
+    bool isBusy = false,
+    bool hasFile = false,
+    VoidCallback? onTap,
+    VoidCallback? onRemove,
   }) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -779,529 +1527,390 @@ class _RegisterTabState extends State<RegisterTab> with WidgetsBindingObserver {
           text: TextSpan(
             text: label,
             style: const TextStyle(
-              fontSize: 13,
+              fontSize: 12,
               fontWeight: FontWeight.w700,
-              color: AppColors.navy,
+              color: Color(0xFF1E293B),
             ),
-            children: isRequired
-                ? const <InlineSpan>[
-                    TextSpan(
-                      text: ' *',
-                      style: TextStyle(
-                        color: AppColors.gold,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                  ]
-                : const <InlineSpan>[],
-          ),
-        ),
-        const SizedBox(height: 6),
-        Container(
-          decoration: BoxDecoration(
-            color: Colors.white,
-            borderRadius: BorderRadius.circular(24),
-            boxShadow: const [
-              BoxShadow(
-                color: Color(0x0A000000),
-                blurRadius: 6,
-                offset: Offset(0, 2),
-              ),
-            ],
-          ),
-          child: TextField(
-            controller: controller,
-            keyboardType: keyboardType,
-            textInputAction: textInputAction,
-            inputFormatters: inputFormatters,
-            obscureText: obscureText,
-            onChanged: onChanged,
-            style: const TextStyle(
-              fontSize: 13,
-              fontWeight: FontWeight.w500,
-              color: Colors.black87,
-            ),
-            decoration: InputDecoration(
-              hintText: hint,
-              hintStyle: const TextStyle(
-                fontSize: 13,
-                color: Color(0xFF94A3B8),
-              ),
-              prefixIcon: prefixIcon,
-              suffixIcon: suffixIcon,
-              contentPadding: const EdgeInsets.symmetric(
-                horizontal: 20,
-                vertical: 14,
-              ),
-              filled: true,
-              fillColor: Colors.white,
-              enabledBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(24),
-                borderSide: const BorderSide(
-                  color: Color(0xFFCBD5E1),
-                  width: 1.2,
-                ),
-              ),
-              focusedBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(24),
-                borderSide: const BorderSide(
-                  color: AppColors.gold,
-                  width: 1.8,
-                ),
-              ),
-            ),
-          ),
-        ),
-        if (helperText != null) ...[
-          const SizedBox(height: 4),
-          Padding(
-            padding: const EdgeInsets.only(left: 12),
-            child: Text(
-              helperText,
-              style: const TextStyle(
-                fontSize: 10,
-                color: AppColors.textMuted,
-              ),
-            ),
-          ),
-        ],
-      ],
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return ListView(
-      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-      padding: const EdgeInsets.fromLTRB(28, 16, 28, 45),
-      children: [
-        _buildRoundedInputField(
-          label: 'Student Number',
-          isRequired: true,
-          hint: 'e.g. 23-123456',
-          controller: studentNumberController,
-          keyboardType: TextInputType.number,
-          inputFormatters: [
-            StudentNumberInputFormatter(),
-          ],
-          helperText: 'Format: YY-NNNNNN (hyphen is added automatically)',
-          prefixIcon: const Icon(
-            Icons.tag_rounded,
-            size: 18,
-            color: AppColors.textMuted,
-          ),
-          onChanged: (_) {
-            setState(() {});
-            _scheduleDraftSave();
-          },
-        ),
-        const SizedBox(height: 16),
-        Row(
-          children: [
-            Expanded(
-              child: _buildRoundedInputField(
-                label: 'Surname',
-                isRequired: true,
-                hint: 'Surname',
-                controller: surnameController,
-                prefixIcon: const Icon(
-                  Icons.person_outline_rounded,
-                  size: 18,
-                  color: AppColors.textMuted,
-                ),
-                onChanged: (_) {
-                  setState(() {});
-                  _scheduleDraftSave();
-                },
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: _buildRoundedInputField(
-                label: 'First Name',
-                isRequired: true,
-                hint: 'First name',
-                controller: firstNameController,
-                prefixIcon: const Icon(
-                  Icons.person_outline_rounded,
-                  size: 18,
-                  color: AppColors.textMuted,
-                ),
-                onChanged: (_) {
-                  setState(() {});
-                  _scheduleDraftSave();
-                },
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 16),
-        Row(
-          children: [
-            Expanded(
-              flex: 2,
-              child: _buildRoundedInputField(
-                label: 'Middle Name',
-                hint: 'Middle name',
-                controller: middleNameController,
-                onChanged: (_) => _scheduleDraftSave(),
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: _buildRoundedInputField(
-                label: 'Extension',
-                hint: 'Jr., Sr.',
-                controller: extensionController,
-                onChanged: (_) => _scheduleDraftSave(),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 16),
-        _buildRoundedInputField(
-          label: 'Email Address',
-          isRequired: true,
-          hint: 'Enter your email address',
-          controller: emailController,
-          keyboardType: TextInputType.emailAddress,
-          prefixIcon: const Icon(
-            Icons.mail_outline_rounded,
-            size: 18,
-            color: AppColors.textMuted,
-          ),
-          onChanged: (_) {
-            setState(() {});
-            _scheduleDraftSave();
-          },
-        ),
-        if (emailController.text.isNotEmpty && !validEmail) ...[
-          const SizedBox(height: 4),
-          const Padding(
-            padding: EdgeInsets.only(left: 12),
-            child: Text(
-              'Enter a valid email address',
-              style: TextStyle(
-                fontSize: 10,
-                color: AppColors.error,
-              ),
-            ),
-          ),
-        ],
-        const SizedBox(height: 16),
-        _buildRoundedInputField(
-          label: 'Password',
-          isRequired: true,
-          hint: 'Create a password',
-          controller: passwordController,
-          obscureText: hidePassword,
-          prefixIcon: const Icon(
-            Icons.lock_outline_rounded,
-            size: 18,
-            color: AppColors.textMuted,
-          ),
-          onChanged: (_) => setState(() {}),
-          suffixIcon: IconButton(
-            onPressed: () => setState(() => hidePassword = !hidePassword),
-            icon: Icon(
-              hidePassword
-                  ? Icons.visibility_off_outlined
-                  : Icons.visibility_outlined,
-              size: 18,
-              color: AppColors.textMuted,
-            ),
-          ),
-        ),
-        const SizedBox(height: 10),
-        Padding(
-          padding: const EdgeInsets.only(left: 6),
-          child: Column(
-            children: [
-              _PasswordRequirement(
-                  passed: hasMinimumLength, text: 'At least 12 characters'),
-              _PasswordRequirement(
-                  passed: hasNumber, text: 'At least one number'),
-              _PasswordRequirement(
-                  passed: hasSpecialCharacter,
-                  text: 'At least one special character'),
-            ],
-          ),
-        ),
-        const SizedBox(height: 16),
-        _buildRoundedInputField(
-          label: 'Confirm Password',
-          isRequired: true,
-          hint: 'Confirm your password',
-          controller: confirmPasswordController,
-          obscureText: hideConfirmPassword,
-          textInputAction: TextInputAction.done,
-          prefixIcon: const Icon(
-            Icons.lock_outline_rounded,
-            size: 18,
-            color: AppColors.textMuted,
-          ),
-          onChanged: (_) => setState(() {}),
-          suffixIcon: IconButton(
-            onPressed: () =>
-                setState(() => hideConfirmPassword = !hideConfirmPassword),
-            icon: Icon(
-              hideConfirmPassword
-                  ? Icons.visibility_off_outlined
-                  : Icons.visibility_outlined,
-              size: 18,
-              color: AppColors.textMuted,
-            ),
-          ),
-        ),
-        if (confirmPasswordController.text.isNotEmpty) ...[
-          const SizedBox(height: 6),
-          Padding(
-            padding: const EdgeInsets.only(left: 12),
-            child: Row(
-              children: [
-                Icon(
-                  passwordsMatch
-                      ? Icons.check_circle_rounded
-                      : Icons.cancel_rounded,
-                  size: 14,
-                  color: passwordsMatch ? AppColors.success : AppColors.error,
-                ),
-                const SizedBox(width: 6),
-                Text(
-                  passwordsMatch
-                      ? 'Passwords match'
-                      : 'Passwords do not match',
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: passwordsMatch ? AppColors.success : AppColors.error,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
-        const SizedBox(height: 24),
-        RichText(
-          text: const TextSpan(
-            text: 'Profile Picture',
-            style: TextStyle(
-              fontSize: 13,
-              fontWeight: FontWeight.w700,
-              color: AppColors.navy,
-            ),
-            children: [
+            children: const [
               TextSpan(
                 text: ' *',
                 style: TextStyle(
-                  color: AppColors.gold,
-                  fontWeight: FontWeight.bold,
+                  color: Color(0xFFDC2626),
+                  fontWeight: FontWeight.w800,
                 ),
               ),
             ],
           ),
         ),
-        const SizedBox(height: 8),
+        const SizedBox(height: 6),
         InkWell(
-          onTap: validatingPhoto || registering ? null : pickProfilePhoto,
-          borderRadius: BorderRadius.circular(20),
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(14),
           child: Container(
             width: double.infinity,
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 20),
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
             decoration: BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.circular(20),
+              color: isComplete
+                  ? const Color(0xFFF0FDF4)
+                  : const Color(0xFFF8FAFC),
+              borderRadius: BorderRadius.circular(14),
               border: Border.all(
-                color: facePhotoValid
-                    ? AppColors.success
-                    : const Color(0xFFE2E8F0),
-                width: 1.5,
+                color: isComplete
+                    ? const Color(0xFF4ADE80)
+                    : const Color(0xFFCBD5E1),
+                width: 1.2,
               ),
-              boxShadow: const [
-                BoxShadow(
-                  color: Color(0x06000000),
-                  blurRadius: 8,
-                  offset: Offset(0, 2),
-                ),
-              ],
             ),
             child: Row(
               children: [
                 Container(
-                  width: 44,
-                  height: 44,
+                  width: 42,
+                  height: 42,
                   decoration: BoxDecoration(
-                    color: facePhotoValid
-                        ? const Color(0xFFDCFCE7)
-                        : const Color(0xFFF1F5F9),
-                    borderRadius: BorderRadius.circular(12),
+                    color:
+                        isComplete ? const Color(0xFFDCFCE7) : Colors.white,
+                    borderRadius: BorderRadius.circular(11),
+                    border: Border.all(
+                      color: isComplete
+                          ? const Color(0xFF86EFAC)
+                          : const Color(0xFFE2E8F0),
+                    ),
                   ),
-                  child: validatingPhoto
+                  child: isBusy
                       ? const Padding(
                           padding: EdgeInsets.all(10),
                           child: CircularProgressIndicator(
-                            strokeWidth: 2.5,
+                            strokeWidth: 2.2,
                             color: AppColors.navy,
                           ),
                         )
                       : Icon(
-                          facePhotoValid
+                          isComplete
                               ? Icons.check_circle_rounded
-                              : Icons.camera_alt_rounded,
-                          size: 24,
-                          color: facePhotoValid
-                              ? AppColors.success
+                              : defaultIcon,
+                          size: 22,
+                          color: isComplete
+                              ? const Color(0xFF16A34A)
                               : AppColors.navy,
                         ),
                 ),
-                const SizedBox(width: 14),
+                const SizedBox(width: 12),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        profilePhoto?.name ?? 'Take Profile Photo',
+                        title,
                         style: const TextStyle(
                           fontSize: 13,
-                          fontWeight: FontWeight.bold,
-                          color: AppColors.navy,
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xFF0F172A),
                         ),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                       ),
                       const SizedBox(height: 2),
                       Text(
-                        validatingPhoto
-                            ? 'Scanning reference photo...'
-                            : photoValidationMessage ??
-                                'Take a clear, well-lit live headshot',
+                        subtitle,
                         style: TextStyle(
                           fontSize: 11,
-                          color: facePhotoValid
-                              ? AppColors.success
+                          fontWeight:
+                              isComplete ? FontWeight.w600 : FontWeight.w400,
+                          color: isComplete
+                              ? const Color(0xFF15803D)
                               : AppColors.textMuted,
                         ),
                       ),
                     ],
                   ),
                 ),
-                if (profilePhoto != null && !validatingPhoto)
+                if (hasFile && !isBusy && onRemove != null)
                   IconButton(
-                    onPressed: removeProfilePhoto,
+                    onPressed: onRemove,
+                    visualDensity: VisualDensity.compact,
                     icon: const Icon(
                       Icons.close_rounded,
-                      color: Colors.grey,
+                      color: Color(0xFF64748B),
                       size: 18,
+                    ),
+                  )
+                else if (!hasFile && !isBusy)
+                  Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: const Color(0xFFCBD5E1)),
+                    ),
+                    child: const Text(
+                      'Select',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: AppColors.navy,
+                      ),
                     ),
                   ),
               ],
             ),
           ),
         ),
-        const SizedBox(height: 20),
-        RichText(
-          text: const TextSpan(
-            text: 'Form 5 Document',
-            style: TextStyle(
-              fontSize: 13,
-              fontWeight: FontWeight.w700,
-              color: AppColors.navy,
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bool showStudentNumberError =
+        studentNumberController.text.isNotEmpty && !validStudentNumber;
+    final bool showEmailError =
+        emailController.text.isNotEmpty && !validEmail;
+
+    return ListView(
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+      padding: const EdgeInsets.fromLTRB(20, 14, 20, 44),
+      children: [
+        // 1. STUDENT IDENTITY
+        _buildSectionCard(
+          title: 'Student Identity',
+          subtitle: 'Enter your official university details',
+          icon: Icons.badge_outlined,
+          children: [
+            _buildInputField(
+              label: 'Student Number',
+              isRequired: true,
+              hint: 'e.g. 23-123456',
+              controller: studentNumberController,
+              keyboardType: TextInputType.number,
+              inputFormatters: [
+                StudentNumberInputFormatter(),
+              ],
+              helperText: 'Format: YY-NNNNNN (hyphen is added automatically)',
+              errorText: showStudentNumberError
+                  ? 'Enter a valid 8-digit student number (e.g. 23-140012)'
+                  : null,
+              prefixIcon: const Icon(
+                Icons.tag_rounded,
+                size: 18,
+                color: AppColors.textMuted,
+              ),
+              onChanged: (_) {
+                setState(() {});
+                _scheduleDraftSave();
+              },
             ),
-            children: [
-              TextSpan(
-                text: ' *',
-                style: TextStyle(
-                  color: AppColors.gold,
-                  fontWeight: FontWeight.bold,
+            const SizedBox(height: 14),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  child: _buildInputField(
+                    label: 'Surname',
+                    isRequired: true,
+                    hint: 'Dela Cruz',
+                    controller: surnameController,
+                    focusNode: _surnameFocus,
+                    textCapitalization: TextCapitalization.words,
+                    onChanged: (_) {
+                      setState(() {});
+                      _scheduleDraftSave();
+                    },
+                  ),
                 ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: _buildInputField(
+                    label: 'First Name',
+                    isRequired: true,
+                    hint: 'Juan',
+                    controller: firstNameController,
+                    focusNode: _firstNameFocus,
+                    textCapitalization: TextCapitalization.words,
+                    onChanged: (_) {
+                      setState(() {});
+                      _scheduleDraftSave();
+                    },
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  flex: 2,
+                  child: _buildInputField(
+                    label: 'Middle Name',
+                    hint: 'Optional',
+                    controller: middleNameController,
+                    focusNode: _middleNameFocus,
+                    textCapitalization: TextCapitalization.words,
+                    onChanged: (_) => _scheduleDraftSave(),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: _buildInputField(
+                    label: 'Extension',
+                    hint: 'Jr., Sr.',
+                    controller: extensionController,
+                    focusNode: _extensionFocus,
+                    textCapitalization: TextCapitalization.words,
+                    onChanged: (_) => _scheduleDraftSave(),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+        const SizedBox(height: 16),
+
+        // 2. ACCOUNT & PASSWORD
+        _buildSectionCard(
+          title: 'Account & Security',
+          subtitle: 'Set your login email and strong password',
+          icon: Icons.shield_outlined,
+          children: [
+            _buildInputField(
+              label: 'Email Address',
+              isRequired: true,
+              hint: 'student@example.com',
+              controller: emailController,
+              keyboardType: TextInputType.emailAddress,
+              errorText: showEmailError ? 'Enter a valid email address' : null,
+              prefixIcon: const Icon(
+                Icons.mail_outline_rounded,
+                size: 18,
+                color: AppColors.textMuted,
+              ),
+              onChanged: (_) {
+                setState(() {});
+                _scheduleDraftSave();
+              },
+            ),
+            const SizedBox(height: 14),
+            _buildInputField(
+              label: 'Password',
+              isRequired: true,
+              hint: 'Create a strong password',
+              controller: passwordController,
+              obscureText: hidePassword,
+              prefixIcon: const Icon(
+                Icons.lock_outline_rounded,
+                size: 18,
+                color: AppColors.textMuted,
+              ),
+              onChanged: (_) => setState(() {}),
+              suffixIcon: IconButton(
+                onPressed: () => setState(() => hidePassword = !hidePassword),
+                icon: Icon(
+                  hidePassword
+                      ? Icons.visibility_off_outlined
+                      : Icons.visibility_outlined,
+                  size: 18,
+                  color: AppColors.textMuted,
+                ),
+              ),
+            ),
+            const SizedBox(height: 10),
+            _buildPasswordRulesCard(),
+            const SizedBox(height: 14),
+            _buildInputField(
+              label: 'Confirm Password',
+              isRequired: true,
+              hint: 'Re-enter your password',
+              controller: confirmPasswordController,
+              obscureText: hideConfirmPassword,
+              textInputAction: TextInputAction.done,
+              errorText:
+                  confirmPasswordController.text.isNotEmpty && !passwordsMatch
+                      ? 'Passwords do not match'
+                      : null,
+              prefixIcon: const Icon(
+                Icons.lock_outline_rounded,
+                size: 18,
+                color: AppColors.textMuted,
+              ),
+              onChanged: (_) => setState(() {}),
+              suffixIcon: IconButton(
+                onPressed: () =>
+                    setState(() => hideConfirmPassword = !hideConfirmPassword),
+                icon: Icon(
+                  hideConfirmPassword
+                      ? Icons.visibility_off_outlined
+                      : Icons.visibility_outlined,
+                  size: 18,
+                  color: AppColors.textMuted,
+                ),
+              ),
+            ),
+            if (confirmPasswordController.text.isNotEmpty &&
+                passwordsMatch) ...[
+              const SizedBox(height: 6),
+              const Row(
+                children: [
+                  Icon(
+                    Icons.check_circle_rounded,
+                    size: 14,
+                    color: Color(0xFF16A34A),
+                  ),
+                  SizedBox(width: 5),
+                  Text(
+                    'Passwords match',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      color: Color(0xFF16A34A),
+                    ),
+                  ),
+                ],
               ),
             ],
-          ),
+          ],
         ),
-        const SizedBox(height: 8),
-        InkWell(
-          onTap: registering ? null : pickForm5,
-          borderRadius: BorderRadius.circular(20),
-          child: Container(
-            width: double.infinity,
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 20),
-            decoration: BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.circular(20),
-              border: Border.all(
-                color: form5 != null
-                    ? AppColors.success
-                    : const Color(0xFFE2E8F0),
-                width: 1.5,
-              ),
-              boxShadow: const [
-                BoxShadow(
-                  color: Color(0x06000000),
-                  blurRadius: 8,
-                  offset: Offset(0, 2),
-                ),
-              ],
+        const SizedBox(height: 16),
+
+        // 3. IDENTITY VERIFICATION DOCUMENTS
+        _buildSectionCard(
+          title: 'Identity Verification',
+          subtitle: 'Required to activate biometric attendance',
+          icon: Icons.verified_user_outlined,
+          children: [
+            _buildUploadTile(
+              label: 'Live Profile Photo',
+              title: profilePhoto?.name ?? 'Capture Live Reference Photo',
+              subtitle: validatingPhoto
+                  ? 'Scanning reference photo...'
+                  : photoValidationMessage ??
+                      'Clear, well-lit front headshot via camera',
+              defaultIcon: Icons.camera_alt_rounded,
+              isComplete: facePhotoValid,
+              isBusy: validatingPhoto,
+              hasFile: profilePhoto != null,
+              onTap: validatingPhoto || registering ? null : pickProfilePhoto,
+              onRemove: removeProfilePhoto,
             ),
-            child: Row(
-              children: [
-                Container(
-                  width: 44,
-                  height: 44,
-                  decoration: BoxDecoration(
-                    color: form5 != null
-                        ? const Color(0xFFDCFCE7)
-                        : const Color(0xFFF1F5F9),
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: Icon(
-                    form5 != null
-                        ? Icons.description_rounded
-                        : Icons.picture_as_pdf_outlined,
-                    size: 24,
-                    color: form5 != null ? AppColors.success : AppColors.navy,
-                  ),
-                ),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        _cachedForm5DisplayName ??
-                            form5?.name ??
-                            'Upload Form 5 PDF',
-                        style: const TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.bold,
-                          color: AppColors.navy,
-                        ),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      const SizedBox(height: 2),
-                      const Text(
-                        'PDF document only (Maximum 10MB)',
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: AppColors.textMuted,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                if (form5 != null)
-                  IconButton(
-                    onPressed: removeForm5,
-                    icon: const Icon(
-                      Icons.close_rounded,
-                      color: Colors.grey,
-                      size: 18,
-                    ),
-                  ),
-              ],
+            const SizedBox(height: 14),
+            _buildUploadTile(
+              label: 'Form 5 Document',
+              title: _cachedForm5DisplayName ??
+                  form5?.name ??
+                  'Upload Official Form 5 (PDF)',
+              subtitle: form5 != null
+                  ? 'PDF attached and ready for verification'
+                  : 'Official enrollment PDF (Maximum 10 MB)',
+              defaultIcon: Icons.picture_as_pdf_outlined,
+              isComplete: form5 != null,
+              hasFile: form5 != null,
+              onTap: registering ? null : pickForm5,
+              onRemove: removeForm5,
             ),
-          ),
+          ],
         ),
-        const SizedBox(height: 30),
+        const SizedBox(height: 22),
+
         SizedBox(
           width: double.infinity,
           height: 50,
@@ -1310,9 +1919,10 @@ class _RegisterTabState extends State<RegisterTab> with WidgetsBindingObserver {
             style: ElevatedButton.styleFrom(
               backgroundColor: AppColors.navy,
               disabledBackgroundColor: const Color(0xFFCBD5E1),
-              elevation: 2,
+              disabledForegroundColor: const Color(0xFF64748B),
+              elevation: 0,
               shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(25),
+                borderRadius: BorderRadius.circular(14),
               ),
             ),
             child: registering
@@ -1327,20 +1937,20 @@ class _RegisterTabState extends State<RegisterTab> with WidgetsBindingObserver {
                 : const Text(
                     'Register & Verify Form 5',
                     style: TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.bold,
+                      fontSize: 14.5,
+                      fontWeight: FontWeight.w700,
                       color: Colors.white,
                     ),
                   ),
           ),
         ),
-        const SizedBox(height: 14),
+        const SizedBox(height: 10),
         const Center(
           child: Text(
-            'Your account will require live facial verification before activation.',
+            'Live facial verification will follow immediately after submission.',
             textAlign: TextAlign.center,
             style: TextStyle(
-              fontSize: 10,
+              fontSize: 11,
               color: AppColors.textMuted,
             ),
           ),
@@ -1383,29 +1993,35 @@ class _InstructionRow extends StatelessWidget {
 class _PasswordRequirement extends StatelessWidget {
   final bool passed;
   final String text;
+  final bool isLast;
 
   const _PasswordRequirement({
     required this.passed,
     required this.text,
+    this.isLast = false,
   });
 
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.only(bottom: 4),
+      padding: EdgeInsets.only(bottom: isLast ? 0 : 6),
       child: Row(
         children: [
           Icon(
-            passed ? Icons.check_circle_rounded : Icons.circle_outlined,
-            size: 13,
-            color: passed ? AppColors.success : AppColors.textMuted,
+            passed ? Icons.check_circle_rounded : Icons.radio_button_unchecked,
+            size: 14,
+            color: passed ? const Color(0xFF16A34A) : const Color(0xFF94A3B8),
           ),
-          const SizedBox(width: 6),
-          Text(
-            text,
-            style: TextStyle(
-              fontSize: 11,
-              color: passed ? AppColors.success : AppColors.textSecondary,
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              text,
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: passed ? FontWeight.w600 : FontWeight.w500,
+                color:
+                    passed ? const Color(0xFF15803D) : const Color(0xFF475569),
+              ),
             ),
           ),
         ],
@@ -1415,7 +2031,7 @@ class _PasswordRequirement extends StatelessWidget {
 }
 
 // ============================================================================
-// CLEAN CAMERA CAPTURE WITH LIGHTING & ALIGNMENT STABILITY GATE
+// HIGH-RESOLUTION CAMERA CAPTURE WITH LIGHTING & ALIGNMENT STABILITY GATE
 // ============================================================================
 
 class ProfileCameraScreen extends StatefulWidget {
@@ -1479,16 +2095,38 @@ class _ProfileCameraScreenState extends State<ProfileCameraScreen> {
       );
       _frontCamera = front;
 
-      final CameraController controller = CameraController(
-        front,
-        ResolutionPreset.medium,
-        enableAudio: false,
-        imageFormatGroup: Platform.isAndroid
-            ? ImageFormatGroup.nv21
-            : ImageFormatGroup.bgra8888,
-      );
+      // Use the device's highest supported camera resolution (with fallback
+      // to veryHigh only if a specific device rejects max).
+      CameraController? controller;
+      for (final preset in const [
+        ResolutionPreset.max,
+        ResolutionPreset.veryHigh,
+      ]) {
+        final candidate = CameraController(
+          front,
+          preset,
+          enableAudio: false,
+          imageFormatGroup: Platform.isAndroid
+              ? ImageFormatGroup.nv21
+              : ImageFormatGroup.bgra8888,
+        );
+        try {
+          await candidate.initialize();
+          controller = candidate;
+          break;
+        } catch (_) {
+          await candidate.dispose();
+        }
+      }
 
-      await controller.initialize();
+      if (controller == null) {
+        if (mounted) {
+          setState(() {
+            _errorMessage = 'Unable to initialize camera at high resolution.';
+          });
+        }
+        return;
+      }
 
       try {
         await controller.setExposureMode(ExposureMode.auto);
@@ -1692,9 +2330,9 @@ class _ProfileCameraScreenState extends State<ProfileCameraScreen> {
     int count = 0;
 
     if (image.format.group == ImageFormatGroup.bgra8888) {
-      for (int y = startY; y < endY; y += 4) {
+      for (int y = startY; y < endY; y += 8) {
         final int rowOffset = y * bytesPerRow;
-        for (int x = startX; x < endX; x += 4) {
+        for (int x = startX; x < endX; x += 8) {
           final int idx = rowOffset + x * 4;
           if (idx + 2 < bytes.length) {
             sum += (bytes[idx] + bytes[idx + 1] + bytes[idx + 2]) ~/ 3;
@@ -1703,9 +2341,9 @@ class _ProfileCameraScreenState extends State<ProfileCameraScreen> {
         }
       }
     } else {
-      for (int y = startY; y < endY; y += 4) {
+      for (int y = startY; y < endY; y += 8) {
         final int rowOffset = y * bytesPerRow;
-        for (int x = startX; x < endX; x += 4) {
+        for (int x = startX; x < endX; x += 8) {
           final int idx = rowOffset + x;
           if (idx < bytes.length) {
             sum += bytes[idx];
@@ -1802,12 +2440,14 @@ class _ProfileCameraScreenState extends State<ProfileCameraScreen> {
 
       double lumaSum = 0;
       int samples = 0;
+      final int stepY = (unmirrored.height ~/ 40).clamp(4, 32);
+      final int stepX = (unmirrored.width ~/ 40).clamp(4, 32);
       for (int y = unmirrored.height ~/ 4;
           y < (unmirrored.height * 3) ~/ 4;
-          y += 8) {
+          y += stepY) {
         for (int x = unmirrored.width ~/ 4;
             x < (unmirrored.width * 3) ~/ 4;
-            x += 8) {
+            x += stepX) {
           final pixel = unmirrored.getPixel(x, y);
           lumaSum += (pixel.r + pixel.g + pixel.b) / 3.0;
           samples++;
@@ -1825,7 +2465,8 @@ class _ProfileCameraScreenState extends State<ProfileCameraScreen> {
         );
       }
 
-      final encoded = img.encodeJpg(finalImage, quality: 95);
+      // Preserve full sensor dimensions at maximum JPEG quality
+      final encoded = img.encodeJpg(finalImage, quality: 100);
 
       await File(rawFile.path).writeAsBytes(encoded, flush: true);
       return rawFile;
@@ -1927,6 +2568,7 @@ class _ProfileCameraScreenState extends State<ProfileCameraScreen> {
                         ? Image.file(
                             File(_capturedImage!.path),
                             fit: BoxFit.cover,
+                            filterQuality: FilterQuality.high,
                             width: double.infinity,
                             height: double.infinity,
                           )
