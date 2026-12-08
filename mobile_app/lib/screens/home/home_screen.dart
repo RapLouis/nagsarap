@@ -12,14 +12,13 @@ import '../../services/attendance_service.dart';
 import '../../services/auth_service.dart';
 import '../../services/event_service.dart';
 import '../../services/notification_service.dart';
-import '../../services/profile_service.dart';
 import '../../services/sanction_service.dart';
+import '../../widgets/main_app_header.dart';
 import '../../widgets/main_bottom_navigation.dart';
 
 import '../attendance/attendance_face_verification_screen.dart';
 import '../attendance/attendance_history_screen.dart';
 import '../calendar/calendar_screen.dart';
-import '../profile/profile_screen.dart';
 
 class _EventCheckpointInfo {
   final int slotIndex;
@@ -66,6 +65,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   static const Color gold = Color(0xFFFFC800);
   static const Color muted = Color(0xFF64748B);
 
+  // In-memory dashboard snapshot so returning to Home renders instantly with zero spinner.
+  static List<EventItem> _cachedEvents = const [];
+  static List<AttendanceHistoryItem> _cachedHistory = const [];
+  static int _cachedAttendanceCount = 0;
+  static int _cachedUnreadCount = 0;
+  static bool _hasSnapshot = false;
+
   bool _loading = true;
   bool _dashboardBusy = false;
   bool _syncingOffline = false;
@@ -80,8 +86,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   int _unreadCount = 0;
   int _pendingOfflineCount = 0;
 
-  Uint8List? _profilePhoto;
-
   Map<String, dynamic>? _currentUser;
   Map<String, dynamic>? _currentStudent;
 
@@ -95,11 +99,30 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _currentUser = widget.user;
     _currentStudent = widget.student;
 
+    if (_hasSnapshot) {
+      _events = _cachedEvents;
+      _historyRecords = _cachedHistory;
+      _attendanceCount = _cachedAttendanceCount;
+      _unreadCount = _cachedUnreadCount;
+      _loading = false;
+
+      final rebuilt = <String, List<_EventCheckpointInfo>>{};
+      for (final evt in _events) {
+        rebuilt[_eventCacheKey(evt)] = _computeEventCheckpoints(
+          evt,
+          _historyRecords,
+        );
+      }
+      _checkpointCache = rebuilt;
+    }
+
     _startWindowTicker();
 
-    final dashboardLoad = _loadDashboard();
-    _restoreIdentity();
-    _loadProfilePhoto();
+    final dashboardLoad = _loadDashboard(showMainLoader: !_hasSnapshot);
+
+    if (_currentUser == null || _currentStudent == null) {
+      _restoreIdentity();
+    }
 
     if (widget.openScannerOnLoad) {
       dashboardLoad.then((_) {
@@ -156,8 +179,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     return 'Student';
   }
 
-  String get _studentNumber => _readStudent(['student_number', 'student_no']);
-
   String _readStudent(List<String> keys) {
     for (final key in keys) {
       final value =
@@ -183,13 +204,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   Future<void> _restoreIdentity() async {
     try {
-      final result = await AuthService.instance.me();
-      if (!mounted || !result.success) return;
-
-      setState(() {
-        _currentUser = result.user ?? _currentUser;
-        _currentStudent = result.student ?? _currentStudent;
-      });
+      final cached = await AuthService.instance.restoreOfflineSession();
+      if (mounted && cached.success) {
+        setState(() {
+          _currentUser = cached.user ?? _currentUser;
+          _currentStudent = cached.student ?? _currentStudent;
+        });
+      }
     } catch (e) {
       debugPrint('HOME IDENTITY RESTORE ERROR: $e');
     }
@@ -208,48 +229,39 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         .join(' ');
   }
 
-  Future<void> _loadProfilePhoto() async {
-    try {
-      final photo = await ProfileService.instance.getProfilePhoto();
-      if (!mounted) return;
-      setState(() {
-        _profilePhoto = photo;
-      });
-    } catch (e) {
-      debugPrint('HOME PROFILE PHOTO ERROR: $e');
-    }
-  }
-
-  Widget _profileAvatar({double radius = 17}) {
-    return CircleAvatar(
-      radius: radius,
-      backgroundColor: const Color(0xFFE2E8F0),
-      backgroundImage:
-          _profilePhoto != null ? MemoryImage(_profilePhoto!) : null,
-      child: _profilePhoto == null
-          ? Icon(
-              Icons.person_rounded,
-              color: navy,
-              size: radius * 1.15,
-            )
-          : null,
-    );
-  }
-
   Future<void> _reloadPage() async {
     HapticFeedback.lightImpact();
-    await Future.wait([
-      _loadDashboard(showMainLoader: true),
-      _restoreIdentity(),
-      _loadProfilePhoto(),
-    ]);
+    await _loadDashboard(showMainLoader: true);
   }
 
-  Future<void> _syncSanctionsSafely() async {
+  Future<void> _syncOfflineQueueInBackground(int pendingBefore) async {
+    if (pendingBefore <= 0 || _syncingOffline) return;
+
+    if (mounted) setState(() => _syncingOffline = true);
     try {
-      await SanctionService.instance.getSanctions();
+      final syncResult =
+          await AttendanceService.instance.syncPendingAttendances();
+      if (!mounted) return;
+      setState(() {
+        _pendingOfflineCount = syncResult.remaining;
+      });
+      if (syncResult.synced > 0) {
+        final historyResult =
+            await AttendanceHistoryService.instance.getHistory();
+        if (mounted && historyResult.success) {
+          _cachedHistory = historyResult.records;
+          _cachedAttendanceCount =
+              historyResult.records.where((r) => r.isRecorded).length;
+          setState(() {
+            _historyRecords = _cachedHistory;
+            _attendanceCount = _cachedAttendanceCount;
+          });
+        }
+      }
     } catch (e) {
-      debugPrint('SANCTION SYNC ERROR: $e');
+      debugPrint('HOME OFFLINE SYNC ERROR: $e');
+    } finally {
+      if (mounted) setState(() => _syncingOffline = false);
     }
   }
 
@@ -265,43 +277,29 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
 
     try {
-      final pendingBefore =
-          await AttendanceService.instance.pendingOfflineCount();
-
-      if (mounted && pendingBefore != _pendingOfflineCount) {
-        setState(() {
-          _pendingOfflineCount = pendingBefore;
-        });
-      }
-
-      if (pendingBefore > 0) {
-        if (mounted) setState(() => _syncingOffline = true);
-        try {
-          final syncResult =
-              await AttendanceService.instance.syncPendingAttendances();
-          if (mounted) {
-            setState(() => _pendingOfflineCount = syncResult.remaining);
-          }
-        } catch (e) {
-          debugPrint('HOME OFFLINE SYNC ERROR: $e');
-        } finally {
-          if (mounted) setState(() => _syncingOffline = false);
-        }
-      }
+      // Kick off sanctions & offline sync in background without blocking event display.
+      unawaited(
+        SanctionService.instance.getSanctions().catchError((Object e) {
+          debugPrint('SANCTION SYNC ERROR: $e');
+          return const SanctionResult(
+            success: false,
+            message: '',
+            sanctions: [],
+          );
+        }),
+      );
 
       final results = await Future.wait([
         EventService.instance.getEvents(),
         AttendanceHistoryService.instance.getHistory(),
         NotificationService.instance.getNotifications(),
-        _syncSanctionsSafely(),
+        AttendanceService.instance.pendingOfflineCount(),
       ]);
 
       final eventResult = results[0] as EventResult;
       final historyResult = results[1] as AttendanceHistoryResult;
       final notificationResult = results[2] as NotificationResult;
-
-      final pendingAfter =
-          await AttendanceService.instance.pendingOfflineCount();
+      final pendingBefore = results[3] as int;
 
       if (!mounted) return;
 
@@ -317,8 +315,25 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         );
       }
 
+      final nextAttendanceCount = historyResult.success
+          ? nextHistory.where((r) => r.isRecorded).length
+          : _attendanceCount;
+      final nextUnreadCount = notificationResult.success
+          ? notificationResult.unreadCount
+          : _unreadCount;
+
+      if (eventResult.success || historyResult.success) {
+        _cachedEvents = nextEvents;
+        _cachedHistory = nextHistory;
+        _cachedAttendanceCount = nextAttendanceCount;
+        _cachedUnreadCount = nextUnreadCount;
+        _hasSnapshot = true;
+      }
+
+      MainBottomNavigation.updateUnreadCount(nextUnreadCount);
+
       setState(() {
-        _pendingOfflineCount = pendingAfter;
+        _pendingOfflineCount = pendingBefore;
 
         if (eventResult.success) {
           _events = nextEvents;
@@ -329,17 +344,20 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
         if (historyResult.success) {
           _historyRecords = nextHistory;
-          _attendanceCount =
-              nextHistory.where((r) => r.isRecorded).length;
+          _attendanceCount = nextAttendanceCount;
         }
 
         if (notificationResult.success) {
-          _unreadCount = notificationResult.unreadCount;
+          _unreadCount = nextUnreadCount;
         }
 
         _checkpointCache = rebuiltCache;
         _loading = false;
       });
+
+      if (pendingBefore > 0) {
+        unawaited(_syncOfflineQueueInBackground(pendingBefore));
+      }
     } catch (e) {
       debugPrint('HOME DASHBOARD ERROR: $e');
       if (!mounted) return;
@@ -622,18 +640,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     await Navigator.of(context).pushReplacement(
       MainBottomNavigation.tabRoute(const CalendarScreen()),
     );
-  }
-
-  Future<void> _openProfile() async {
-    await Navigator.of(context).push(
-      MaterialPageRoute<void>(builder: (_) => const ProfileScreen()),
-    );
-    if (mounted) {
-      await Future.wait([
-        _loadProfilePhoto(),
-        _loadDashboard(showMainLoader: false),
-      ]);
-    }
   }
 
   Future<void> _openAttendanceScannerForEvent(EventItem event) async {
@@ -1754,104 +1760,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         return Scaffold(
           backgroundColor:
               isDark ? const Color(0xFF0F172A) : const Color(0xFFF4F6FA),
-          appBar: PreferredSize(
-            preferredSize: const Size.fromHeight(66),
-            child: Container(
-              decoration: BoxDecoration(
-                color: isDark ? const Color(0xFF1E293B) : navy,
-                border: Border(
-                  bottom: BorderSide(
-                    color: isDark
-                        ? const Color(0xFF334155)
-                        : gold.withValues(alpha: 0.35),
-                    width: 1.5,
-                  ),
-                ),
-              ),
-              child: SafeArea(
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
-                  child: Row(
-                    children: [
-                      Material(
-                        color: Colors.transparent,
-                        shape: const CircleBorder(),
-                        clipBehavior: Clip.antiAlias,
-                        child: InkWell(
-                          customBorder: const CircleBorder(),
-                          onTap: _dashboardBusy ? null : _reloadPage,
-                          child: SizedBox(
-                            width: 44,
-                            height: 44,
-                            child: Container(
-                              decoration: BoxDecoration(
-                                color: Colors.white,
-                                shape: BoxShape.circle,
-                                border: Border.all(
-                                  color: gold.withValues(alpha: 0.8),
-                                  width: 1.5,
-                                ),
-                              ),
-                              clipBehavior: Clip.antiAlias,
-                              child: Transform.scale(
-                                scale: 1.45,
-                                child: Image.asset(
-                                  'lib/screens/images/logo.jpeg',
-                                  fit: BoxFit.cover,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                      const Spacer(),
-                      Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        crossAxisAlignment: CrossAxisAlignment.end,
-                        children: [
-                          Text(
-                            'Welcome, $_firstName',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 15,
-                              fontWeight: FontWeight.w700,
-                              letterSpacing: -0.1,
-                            ),
-                          ),
-                          if (_studentNumber.isNotEmpty) ...[
-                            const SizedBox(height: 2),
-                            Text(
-                              _studentNumber,
-                              style: const TextStyle(
-                                color: gold,
-                                fontSize: 11,
-                                fontWeight: FontWeight.w600,
-                                letterSpacing: 0.4,
-                              ),
-                            ),
-                          ],
-                        ],
-                      ),
-                      const SizedBox(width: 10),
-                      InkWell(
-                        borderRadius: BorderRadius.circular(22),
-                        onTap: _openProfile,
-                        child: Container(
-                          padding: const EdgeInsets.all(2),
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            border: Border.all(color: gold, width: 1.6),
-                          ),
-                          child: _profileAvatar(radius: 16),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
+          appBar: MainAppHeader(
+            user: _currentUser,
+            student: _currentStudent,
+            busy: _dashboardBusy,
+            onLogoTap: _reloadPage,
+            onProfileReturned: () => _loadDashboard(showMainLoader: false),
           ),
           body: RefreshIndicator(
             color: gold,
@@ -2668,7 +2582,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           if (!syncing)
             IconButton(
               tooltip: 'Sync now',
-              onPressed: () => _loadDashboard(showMainLoader: false),
+              onPressed: () =>
+                  _syncOfflineQueueInBackground(_pendingOfflineCount),
               icon: const Icon(Icons.sync_rounded, color: navy, size: 20),
             ),
         ],

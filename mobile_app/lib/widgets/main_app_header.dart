@@ -22,6 +22,14 @@ class MainAppHeader extends StatefulWidget implements PreferredSizeWidget {
     this.busy = false,
   });
 
+  /// Call on logout so a different account never sees stale header data.
+  static void clearCache() {
+    _MainAppHeaderState._cachedUser = null;
+    _MainAppHeaderState._cachedStudent = null;
+    _MainAppHeaderState._cachedPhoto = null;
+    _MainAppHeaderState._identityFetched = false;
+  }
+
   @override
   Size get preferredSize => const Size.fromHeight(66);
 
@@ -33,6 +41,11 @@ class _MainAppHeaderState extends State<MainAppHeader> {
   static const Color navy = Color(0xFF080878);
   static const Color gold = Color(0xFFFFC800);
 
+  static Map<String, dynamic>? _cachedUser;
+  static Map<String, dynamic>? _cachedStudent;
+  static Uint8List? _cachedPhoto;
+  static bool _identityFetched = false;
+
   Map<String, dynamic>? _currentUser;
   Map<String, dynamic>? _currentStudent;
   Uint8List? _profilePhoto;
@@ -41,15 +54,19 @@ class _MainAppHeaderState extends State<MainAppHeader> {
   void initState() {
     super.initState();
 
-    _currentUser = widget.user;
-    _currentStudent = widget.student;
+    if (widget.user != null) _cachedUser = widget.user;
+    if (widget.student != null) _cachedStudent = widget.student;
 
-    // Display the cached photo immediately.
-    _profilePhoto = ProfileService.instance.cachedProfilePhoto;
+    _currentUser = _cachedUser;
+    _currentStudent = _cachedStudent;
+    _profilePhoto =
+        ProfileService.instance.cachedProfilePhoto ?? _cachedPhoto;
 
-    _loadIdentity();
+    // Only hydrate if not yet cached in memory — prevents layout shifts or API calls on tab changes.
+    if (!_identityFetched || _currentUser == null || _currentStudent == null) {
+      _loadIdentity();
+    }
 
-    // Only downloads if there is no cached photo.
     if (_profilePhoto == null) {
       _loadProfilePhoto();
     }
@@ -60,43 +77,52 @@ class _MainAppHeaderState extends State<MainAppHeader> {
     super.didUpdateWidget(oldWidget);
 
     if (widget.user != null && widget.user != oldWidget.user) {
+      _cachedUser = widget.user;
       _currentUser = widget.user;
     }
 
     if (widget.student != null && widget.student != oldWidget.student) {
+      _cachedStudent = widget.student;
       _currentStudent = widget.student;
     }
   }
 
-  Future<void> _loadIdentity() async {
-    final cached = await AuthService.instance.restoreOfflineSession();
-
-    if (mounted && cached.success) {
-      setState(() {
-        _currentUser = cached.user ?? _currentUser;
-        _currentStudent = cached.student ?? _currentStudent;
-      });
+  Future<void> _loadIdentity({bool forceRefresh = false}) async {
+    if (_currentUser == null || _currentStudent == null) {
+      final cached = await AuthService.instance.restoreOfflineSession();
+      if (mounted && cached.success) {
+        _cachedUser = cached.user ?? _cachedUser;
+        _cachedStudent = cached.student ?? _cachedStudent;
+        setState(() {
+          _currentUser = _cachedUser;
+          _currentStudent = _cachedStudent;
+        });
+      }
     }
+
+    if (_identityFetched && !forceRefresh) return;
 
     final fresh = await AuthService.instance.me();
+    if (!mounted || !fresh.success) return;
 
-    if (mounted && fresh.success) {
-      setState(() {
-        _currentUser = fresh.user ?? _currentUser;
-        _currentStudent = fresh.student ?? _currentStudent;
-      });
-    }
+    _identityFetched = true;
+    _cachedUser = fresh.user ?? _cachedUser;
+    _cachedStudent = fresh.student ?? _cachedStudent;
+
+    setState(() {
+      _currentUser = _cachedUser;
+      _currentStudent = _cachedStudent;
+    });
   }
 
-  Future<void> _loadProfilePhoto({
-    bool forceRefresh = false,
-  }) async {
+  Future<void> _loadProfilePhoto({bool forceRefresh = false}) async {
     final photo = await ProfileService.instance.getProfilePhoto(
       forceRefresh: forceRefresh,
     );
 
     if (!mounted || photo == null) return;
 
+    _cachedPhoto = photo;
     setState(() {
       _profilePhoto = photo;
     });
@@ -161,10 +187,10 @@ class _MainAppHeaderState extends State<MainAppHeader> {
 
     if (!mounted) return;
 
-    // Refresh only after returning from the profile page.
-    await _loadProfilePhoto(forceRefresh: true);
-
-    await _loadIdentity();
+    await Future.wait([
+      _loadProfilePhoto(forceRefresh: true),
+      _loadIdentity(forceRefresh: true),
+    ]);
 
     widget.onProfileReturned?.call();
   }
@@ -175,6 +201,7 @@ class _MainAppHeaderState extends State<MainAppHeader> {
       listenable: themeController,
       builder: (context, _) {
         final isDark = themeController.isDarkMode;
+        final studentNo = _studentNumber;
 
         return Container(
           decoration: BoxDecoration(
@@ -204,7 +231,7 @@ class _MainAppHeaderState extends State<MainAppHeader> {
                           ? null
                           : () {
                               HapticFeedback.lightImpact();
-                              _loadIdentity();
+                              _loadIdentity(forceRefresh: true);
                               widget.onLogoTap?.call();
                             },
                       child: SizedBox(
@@ -225,6 +252,7 @@ class _MainAppHeaderState extends State<MainAppHeader> {
                             child: Image.asset(
                               'lib/screens/images/logo.jpeg',
                               fit: BoxFit.cover,
+                              gaplessPlayback: true,
                             ),
                           ),
                         ),
@@ -247,10 +275,11 @@ class _MainAppHeaderState extends State<MainAppHeader> {
                           letterSpacing: -0.1,
                         ),
                       ),
-                      if (_studentNumber.isNotEmpty) ...[
-                        const SizedBox(height: 2),
-                        Text(
-                          _studentNumber,
+                      const SizedBox(height: 2),
+                      SizedBox(
+                        height: 14,
+                        child: Text(
+                          studentNo,
                           style: const TextStyle(
                             color: gold,
                             fontSize: 11,
@@ -258,7 +287,7 @@ class _MainAppHeaderState extends State<MainAppHeader> {
                             letterSpacing: 0.4,
                           ),
                         ),
-                      ],
+                      ),
                     ],
                   ),
                   const SizedBox(width: 10),
@@ -274,19 +303,25 @@ class _MainAppHeaderState extends State<MainAppHeader> {
                           width: 1.6,
                         ),
                       ),
-                      child: CircleAvatar(
-                        radius: 16,
-                        backgroundColor: const Color(0xFFE2E8F0),
-                        backgroundImage: _profilePhoto != null
-                            ? MemoryImage(_profilePhoto!)
-                            : null,
-                        child: _profilePhoto == null
-                            ? const Icon(
-                                Icons.person_rounded,
-                                color: navy,
-                                size: 18.4,
-                              )
-                            : null,
+                      child: SizedBox(
+                        width: 32,
+                        height: 32,
+                        child: ClipOval(
+                          child: ColoredBox(
+                            color: const Color(0xFFE2E8F0),
+                            child: _profilePhoto != null
+                                ? Image.memory(
+                                    _profilePhoto!,
+                                    fit: BoxFit.cover,
+                                    gaplessPlayback: true,
+                                  )
+                                : const Icon(
+                                    Icons.person_rounded,
+                                    color: navy,
+                                    size: 18.4,
+                                  ),
+                          ),
+                        ),
                       ),
                     ),
                   ),

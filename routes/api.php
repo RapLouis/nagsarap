@@ -2,6 +2,7 @@
 
 use App\Http\Controllers\Api\AttendanceController;
 use App\Http\Controllers\Api\AuthController;
+use App\Http\Controllers\Api\DeviceTokenController;
 use App\Http\Controllers\Api\EventController;
 use App\Http\Controllers\Api\FaceChallengeController;
 use App\Http\Controllers\Api\NotificationController;
@@ -48,6 +49,19 @@ Route::prefix('v1')->group(function () {
             '/account/delete',
             [AuthController::class, 'deleteAccount']
         )->middleware('throttle:5,1');
+
+        /*
+         * Push Notification Device Token
+         */
+        Route::post(
+            '/device-token',
+            [DeviceTokenController::class, 'store']
+        );
+
+        Route::delete(
+            '/device-token',
+            [DeviceTokenController::class, 'destroy']
+        );
 
         /*
          * Registration

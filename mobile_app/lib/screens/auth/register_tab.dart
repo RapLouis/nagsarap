@@ -1680,7 +1680,7 @@ class _RegisterTabState extends State<RegisterTab> with WidgetsBindingObserver {
             _buildInputField(
               label: 'Student Number',
               isRequired: true,
-              hint: 'e.g. 23-123456',
+              hint: 'e.g. 12-345678',
               controller: studentNumberController,
               keyboardType: TextInputType.number,
               inputFormatters: [
@@ -1688,7 +1688,7 @@ class _RegisterTabState extends State<RegisterTab> with WidgetsBindingObserver {
               ],
               helperText: 'Format: YY-NNNNNN (hyphen is added automatically)',
               errorText: showStudentNumberError
-                  ? 'Enter a valid 8-digit student number (e.g. 23-140012)'
+                  ? 'Enter a valid 8-digit student number (e.g. 12-345678)'
                   : null,
               prefixIcon: const Icon(
                 Icons.tag_rounded,

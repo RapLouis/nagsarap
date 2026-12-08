@@ -25,6 +25,7 @@ class User extends Authenticatable
         'key_code',
         'department',
         'status',
+        'fcm_token',
     ];
 
     protected $hidden = ['password', 'remember_token'];

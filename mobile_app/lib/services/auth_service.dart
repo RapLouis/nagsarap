@@ -1,10 +1,14 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:dio/dio.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import '../core/api_endpoints.dart';
+import '../widgets/main_app_header.dart';
+import '../widgets/main_bottom_navigation.dart';
 import 'api_service.dart';
+import 'push_notification_service.dart';
 
 class AuthResult {
   final bool success;
@@ -108,6 +112,7 @@ class AuthService {
       final student = parsed.$2;
 
       await saveOfflineSession(user: user, student: student);
+      unawaited(PushNotificationService.instance.syncDeviceToken());
 
       return AuthResult(
         success: true,
@@ -205,6 +210,7 @@ class AuthService {
       final student = parsed.$2;
 
       await saveOfflineSession(user: user, student: student);
+      unawaited(PushNotificationService.instance.syncDeviceToken());
 
       return AuthResult(
         success: true,
@@ -333,6 +339,7 @@ class AuthService {
 
   Future<void> logout() async {
     try {
+      await PushNotificationService.instance.clearDeviceToken();
       await _api.dio.post(
         ApiEndpoints.logout,
         options: Options(
@@ -349,6 +356,8 @@ class AuthService {
 
   Future<AuthResult> deleteAccount({required String password}) async {
     try {
+      await PushNotificationService.instance.clearDeviceToken();
+
       final response = await _api.dio.post(
         _deleteAccountEndpoint,
         data: <String, dynamic>{'password': password},
@@ -421,6 +430,8 @@ class AuthService {
     await _storage.delete(key: _cachedUserKey);
     await _storage.delete(key: _cachedStudentKey);
     await _storage.delete(key: _cachedSessionKey);
+    MainAppHeader.clearCache();
+    MainBottomNavigation.updateUnreadCount(0);
   }
 
   Future<bool> hasSavedSession() {

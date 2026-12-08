@@ -13,6 +13,11 @@ dependencies:
 
   cupertino_icons: ^1.0.8
 
+  # Firebase & Lock-Screen Push Notifications
+  firebase_core: ^3.13.0
+  firebase_messaging: ^15.2.5
+  flutter_local_notifications: ^19.0.0
+
   # Native High-Speed Image Compression
   flutter_image_compress: ^2.3.0
 

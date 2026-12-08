@@ -1,9 +1,12 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:workmanager/workmanager.dart';
 
 import 'controllers/theme_controller.dart';
 import 'screens/splash/app_splash_screen.dart';
 import 'services/attendance_service.dart';
+import 'services/push_notification_service.dart';
 
 final ThemeController themeController = ThemeController();
 
@@ -28,8 +31,8 @@ void callbackDispatcher() {
   });
 }
 
-Future<void> main() async {
-  WidgetsFlutterBinding.ensureInitialized();
+Future<void> _initBackgroundServices() async {
+  await PushNotificationService.instance.initialize();
 
   try {
     await Workmanager().initialize(
@@ -49,8 +52,12 @@ Future<void> main() async {
   } catch (e, stack) {
     debugPrint('[STARTUP WORKMANAGER ERROR] $e\n$stack');
   }
+}
 
+void main() {
+  WidgetsFlutterBinding.ensureInitialized();
   runApp(const MyApp());
+  unawaited(_initBackgroundServices());
 }
 
 class MyApp extends StatefulWidget {

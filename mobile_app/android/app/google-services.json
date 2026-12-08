@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "860577043910",
+    "project_id": "ttnd-60c84",
+    "storage_bucket": "ttnd-60c84.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:860577043910:android:588a42d5a2a5e566004ec7",
+        "android_client_info": {
+          "package_name": "edu.mmsu.ccis.ccis_attendance"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCQtk0aEUkdis6IL9cnPNmL7Kqn89fuBMk"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

@@ -7,35 +7,36 @@ import '../screens/notifications/notifications_screen.dart';
 import '../screens/sanctions/sanctions_screen.dart';
 
 class MainBottomNavigation extends StatelessWidget {
+  /// Shared reactive badge count so switching screens never resets or flickers the badge.
+  static final ValueNotifier<int> unreadCountNotifier = ValueNotifier<int>(0);
+
+  static void updateUnreadCount(int count) {
+    final safe = count < 0 ? 0 : count;
+    if (unreadCountNotifier.value != safe) {
+      unreadCountNotifier.value = safe;
+    }
+  }
+
   final int currentIndex;
-  final int notificationBadge;
+  final int? notificationBadge;
   final VoidCallback? onHomeRefresh;
   final VoidCallback? onScan;
 
   const MainBottomNavigation({
     super.key,
     required this.currentIndex,
-    this.notificationBadge = 0,
+    this.notificationBadge,
     this.onHomeRefresh,
     this.onScan,
   });
 
+  /// Zero-duration route keeps the shared header and bottom navigation completely locked
+  /// with zero blinking or movement when switching tabs.
   static Route<void> tabRoute(Widget screen) {
     return PageRouteBuilder<void>(
       pageBuilder: (context, animation, secondaryAnimation) => screen,
-      transitionDuration: const Duration(milliseconds: 160),
-      reverseTransitionDuration: const Duration(milliseconds: 140),
-      transitionsBuilder: (context, animation, secondaryAnimation, child) {
-        final curved = CurvedAnimation(
-          parent: animation,
-          curve: Curves.easeOutCubic,
-          reverseCurve: Curves.easeInCubic,
-        );
-        return FadeTransition(
-          opacity: curved,
-          child: child,
-        );
-      },
+      transitionDuration: Duration.zero,
+      reverseTransitionDuration: Duration.zero,
     );
   }
 
@@ -95,8 +96,14 @@ class MainBottomNavigation extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (notificationBadge != null && notificationBadge! > 0) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        updateUnreadCount(notificationBadge!);
+      });
+    }
+
     return ListenableBuilder(
-      listenable: themeController,
+      listenable: Listenable.merge([themeController, unreadCountNotifier]),
       builder: (context, _) {
         final isDark = themeController.isDarkMode;
         final bottomInset = MediaQuery.paddingOf(context).bottom;
@@ -106,6 +113,10 @@ class MainBottomNavigation extends StatelessWidget {
             isDark ? const Color(0xFF94A3B8) : const Color(0xFF64748B);
         final selectedColor =
             isDark ? const Color(0xFFFFC800) : const Color(0xFF080878);
+
+        final effectiveBadge = unreadCountNotifier.value > 0
+            ? unreadCountNotifier.value
+            : (notificationBadge ?? 0);
 
         return Container(
           decoration: BoxDecoration(
@@ -148,7 +159,7 @@ class MainBottomNavigation extends StatelessWidget {
                         selectedIcon: Icons.notifications_rounded,
                         label: 'Notifications',
                         isSelected: currentIndex == 1,
-                        badgeCount: notificationBadge,
+                        badgeCount: effectiveBadge,
                         selectedColor: selectedColor,
                         unselectedColor: unselectedColor,
                         onTap: () => _navigateToTab(
@@ -235,24 +246,28 @@ class MainBottomNavigation extends StatelessWidget {
                     Icon(activeIcon, color: color, size: 20.5),
                     if (badgeCount > 0)
                       Positioned(
-                        right: -4,
+                        right: -5,
                         top: -2,
                         child: Container(
-                          padding: const EdgeInsets.all(3),
-                          decoration: const BoxDecoration(
-                            color: Color(0xFFEF4444),
-                            shape: BoxShape.circle,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 4,
+                            vertical: 1.5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFEF4444),
+                            borderRadius: BorderRadius.circular(8),
                           ),
                           constraints: const BoxConstraints(
-                            minWidth: 14,
-                            minHeight: 14,
+                            minWidth: 15,
+                            minHeight: 15,
                           ),
                           child: Text(
-                            '$badgeCount',
+                            badgeCount > 99 ? '99+' : '$badgeCount',
                             style: const TextStyle(
                               color: Colors.white,
-                              fontSize: 8,
+                              fontSize: 8.5,
                               fontWeight: FontWeight.w800,
+                              height: 1.1,
                             ),
                             textAlign: TextAlign.center,
                           ),

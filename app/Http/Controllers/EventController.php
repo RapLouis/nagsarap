@@ -4,11 +4,12 @@ namespace App\Http\Controllers;
 
 use App\Models\Event;
 use App\Models\Student;
+use App\Services\FcmPushService;
+use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
 use Inertia\Inertia;
 use Inertia\Response;
-use Carbon\Carbon;
 
 class EventController extends Controller
 {
@@ -173,7 +174,7 @@ class EventController extends Controller
         ]);
     }
 
-    public function store(Request $request)
+    public function store(Request $request, FcmPushService $pushService)
     {
         $validated = $request->validate([
             'title'                                       => ['required', 'string', 'max:150'],
@@ -185,12 +186,10 @@ class EventController extends Controller
             'schedules'                                   => ['required', 'array', 'min:1'],
             'schedules.*.date'                            => ['required', 'string'],
             'schedules.*.slots'                           => ['required', 'array', 'min:1'],
-            // Session toggle flags
             'schedules.*.slots.*.morning_enabled'         => ['nullable', 'boolean'],
             'schedules.*.slots.*.afternoon_enabled'       => ['nullable', 'boolean'],
             'schedules.*.slots.*.has_morning'             => ['nullable', 'boolean'],
             'schedules.*.slots.*.has_afternoon'           => ['nullable', 'boolean'],
-            // 4 Checkpoint time inputs per slot
             'schedules.*.slots.*.morning_time_in_start'   => ['nullable'],
             'schedules.*.slots.*.morning_time_in_end'     => ['nullable'],
             'schedules.*.slots.*.morning_time_out_start'  => ['nullable'],
@@ -199,7 +198,6 @@ class EventController extends Controller
             'schedules.*.slots.*.afternoon_time_in_end'   => ['nullable'],
             'schedules.*.slots.*.afternoon_time_out_start'=> ['nullable'],
             'schedules.*.slots.*.afternoon_time_out_end'  => ['nullable'],
-            // Legacy fallbacks
             'schedules.*.slots.*.time_in_start'           => ['nullable'],
             'schedules.*.slots.*.time_in_end'             => ['nullable'],
             'schedules.*.slots.*.time_out_start'          => ['nullable'],
@@ -270,12 +268,14 @@ class EventController extends Controller
                 'event_date' => $scheduleDate,
                 'slots'      => $this->sanitizeSlots($schedule['slots']),
             ]);
+
+            $pushService->notifyStudentsForEvent($event, 'created');
         }
 
         return back()->with('message', 'Multi-day events successfully created as separate daily records!');
     }
 
-    public function update(Request $request, Event $event)
+    public function update(Request $request, Event $event, FcmPushService $pushService)
     {
         $validated = $request->validate([
             'title'                                       => ['required', 'string', 'max:150'],
@@ -287,12 +287,10 @@ class EventController extends Controller
             'schedules'                                   => ['required', 'array', 'min:1'],
             'schedules.*.date'                            => ['required', 'string'],
             'schedules.*.slots'                           => ['required', 'array', 'min:1'],
-            // Session toggle flags
             'schedules.*.slots.*.morning_enabled'         => ['nullable', 'boolean'],
             'schedules.*.slots.*.afternoon_enabled'       => ['nullable', 'boolean'],
             'schedules.*.slots.*.has_morning'             => ['nullable', 'boolean'],
             'schedules.*.slots.*.has_afternoon'           => ['nullable', 'boolean'],
-            // 4 Checkpoint time inputs per slot
             'schedules.*.slots.*.morning_time_in_start'   => ['nullable'],
             'schedules.*.slots.*.morning_time_in_end'     => ['nullable'],
             'schedules.*.slots.*.morning_time_out_start'  => ['nullable'],
@@ -336,6 +334,7 @@ class EventController extends Controller
             }
         }
 
+        $wasApproved  = $event->approval_status === 'approved' && $event->is_active;
         $isGeofenced  = $request->boolean('is_geofenced', false);
         $geofenceType = $validated['geofence_type'] ?? 'radius';
 
@@ -368,23 +367,35 @@ class EventController extends Controller
             ]);
         }
 
+        $event->refresh();
+        $pushService->notifyStudentsForEvent($event, $wasApproved ? 'updated' : 'created');
+
         return back()->with('message', 'Event updated successfully!');
     }
 
-    public function updateStatus(Request $request, Event $event)
+    public function updateStatus(Request $request, Event $event, FcmPushService $pushService)
     {
         $validated = $request->validate([
             'approval_status' => ['required', Rule::in(['approved', 'pending', 'declined'])],
         ]);
 
+        $wasApproved = $event->approval_status === 'approved';
         $event->update(['approval_status' => $validated['approval_status']]);
+
+        if (!$wasApproved && $validated['approval_status'] === 'approved') {
+            $pushService->notifyStudentsForEvent($event, 'created');
+        }
 
         return back()->with('message', "Event status updated to {$validated['approval_status']}.");
     }
 
-    public function toggleActive(Event $event)
+    public function toggleActive(Event $event, FcmPushService $pushService)
     {
         $event->update(['is_active' => !$event->is_active]);
+
+        if ($event->is_active && $event->approval_status === 'approved') {
+            $pushService->notifyStudentsForEvent($event, 'created');
+        }
 
         return back()->with('message', 'Event active status updated!');
     }
