@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Privacy Policy — Attend: Student Attendance </title>
+    <title>Privacy Policy — Attend: Student Attendance</title>
     <style>
         body {
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
@@ -68,9 +68,10 @@
     <main class="container">
         <h1>Privacy Policy</h1>
         <div class="meta">
-            <strong>Application:</strong> Attend: Student Attendance <br>
+            <strong>Application:</strong> Attend: Student Attendance<br>
             <strong>Package Name:</strong> edu.mmsu.ccis.ccis_attendance<br>
-            <strong>Effective Date:</strong> November 25, 2026
+            <strong>Developer:</strong> Raphael Louis P. Gabion (4ttnd Development Team, CCIS – MMSU)<br>
+            <strong>Effective Date:</strong> November 25, 2026 &bull; <strong>Last Updated:</strong> December 10, 2026
         </div>
 
         <p>
@@ -109,7 +110,14 @@
             Your account profile, reference photo, and attendance records are retained only for the duration of your active enrollment and academic record-keeping requirements at CCIS/MMSU.
         </p>
         <p>
-            <strong>Requesting Account or Data Deletion:</strong> You may request the deletion of your account and associated personal/biometric data at any time by contacting the system administrators using the contact details below. Upon verification of your student identity, your personal profile, reference selfie, and Form 5 file will be permanently removed from active servers, except where institutional academic records must be retained by university policy.
+            <strong>Account &amp; Data Deletion:</strong> You can permanently delete your account and associated personal/biometric data at any time through either of the following paths:
+        </p>
+        <ul>
+            <li><strong>In-App Self-Service Deletion:</strong> Open the <strong>Profile</strong> screen in the 4ttend app, tap <strong>Delete Account</strong>, and confirm with your password for immediate removal.</li>
+            <li><strong>Web Deletion Portal:</strong> Visit <a href="https://cabiebies.tech/delete-account" style="color: #2563eb;">https://cabiebies.tech/delete-account</a> to delete your account directly without the app installed, or email <a href="mailto:raphaelgabion77@gmail.com" style="color: #2563eb;">raphaelgabion77@gmail.com</a> for assistance (processed within 30 days).</li>
+        </ul>
+        <p>
+            Upon deletion, your user credentials, facial reference photo, biometric embeddings, and uploaded Form 5 file are permanently removed from active servers, except where anonymized institutional attendance records must be retained by university policy.
         </p>
 
         <h2>5. Children's Privacy</h2>
@@ -123,32 +131,32 @@
         </p>
 
         <h2>7. Contact Us</h2>
-<p>If you have questions about this Privacy Policy, data privacy, or account deletion requests, please reach out to the development team:</p>
+        <p>If you have questions about this Privacy Policy, data privacy, or account deletion requests, please reach out to the development team:</p>
 
-<div class="contact-box" style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 20px 24px; margin-top: 12px; line-height: 1.6;">
-    <div style="margin-bottom: 14px;">
-        <strong style="display: block; font-size: 1rem; color: #0f172a; margin-bottom: 4px;">4ttnd Development Team</strong>
-        <span style="color: #475569; font-size: 0.92rem;">
-            College of Computing and Information Sciences<br>
-            Mariano Marcos State University (Batac Main Campus)
-        </span>
-        <ul style="margin: 8px 0 0 18px; padding: 0; color: #334155; font-size: 0.92rem;">
-            <li>Lowell Augusteen G. Cabie</li>
-            <li>Raphael Louis P. Gabion</li>
-            <li>Fiona Kyla S. Garcia</li>
-            <li>Reina Jean R. Rafanan</li>
-        </ul>
-    </div>
+        <div class="contact-box" style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 20px 24px; margin-top: 12px; line-height: 1.6;">
+            <div style="margin-bottom: 14px;">
+                <strong style="display: block; font-size: 1rem; color: #0f172a; margin-bottom: 4px;">4ttnd Development Team</strong>
+                <span style="color: #475569; font-size: 0.92rem;">
+                    College of Computing and Information Sciences<br>
+                    Mariano Marcos State University (Batac Main Campus)
+                </span>
+                <ul style="margin: 8px 0 0 18px; padding: 0; color: #334155; font-size: 0.92rem;">
+                    <li>Lowell Augusteen G. Cabie</li>
+                    <li>Raphael Louis P. Gabion</li>
+                    <li>Fiona Kyla S. Garcia</li>
+                    <li>Reina Jean R. Rafanan</li>
+                </ul>
+            </div>
 
-    <hr style="border: 0; border-top: 1px solid #e2e8f0; margin: 14px 0;">
+            <hr style="border: 0; border-top: 1px solid #e2e8f0; margin: 14px 0;">
 
-    <div style="display: grid; gap: 6px; font-size: 0.93rem; color: #334155;">
-        <div><strong>Email:</strong> <a href="mailto:raphaelgabion77@gmail.com" style="color: #2563eb; text-decoration: none;">raphaelgabion77@gmail.com</a></div>
-        <div><strong>Phone:</strong> <a href="tel:+639152754174" style="color: #2563eb; text-decoration: none;">+63 915 275 4174</a></div>
-        <div><strong>Facebook:</strong> Raphael Gabion</div>
-        <div><strong>Website:</strong> <a href="https://cabiebies.tech" target="_blank" rel="noopener noreferrer" style="color: #2563eb; text-decoration: none;">https://cabiebies.tech</a></div>
-    </div>
-</div>
+            <div style="display: grid; gap: 6px; font-size: 0.93rem; color: #334155;">
+                <div><strong>Email:</strong> <a href="mailto:raphaelgabion77@gmail.com" style="color: #2563eb; text-decoration: none;">raphaelgabion77@gmail.com</a></div>
+                <div><strong>Phone:</strong> <a href="tel:+639152754174" style="color: #2563eb; text-decoration: none;">+63 915 275 4174</a></div>
+                <div><strong>Facebook:</strong> Raphael Gabion</div>
+                <div><strong>Website:</strong> <a href="https://cabiebies.tech" target="_blank" rel="noopener noreferrer" style="color: #2563eb; text-decoration: none;">https://cabiebies.tech</a></div>
+            </div>
+        </div>
     </main>
 </body>
 </html>

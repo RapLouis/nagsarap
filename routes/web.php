@@ -7,6 +7,7 @@ use App\Http\Controllers\Admin\AnalyticsController;
 use App\Http\Controllers\Admin\ClearanceController;
 use App\Http\Controllers\Admin\OrganizerManagementController;
 use App\Http\Controllers\Admin\StudentManagementController;
+use App\Http\Controllers\Api\AuthController as ApiAuthController;
 use App\Http\Controllers\AttendanceController;
 use App\Http\Controllers\EventController;
 use App\Http\Controllers\FaceVerificationController;
@@ -21,9 +22,11 @@ use App\Http\Controllers\StudentSanctionController;
 use App\Http\Middleware\EnsurePasswordIsChanged;
 use App\Http\Middleware\EnsureUserIsOrganizer;
 use App\Models\Student;
+use App\Models\User;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Facades\Storage;
 use Inertia\Inertia;
@@ -40,6 +43,40 @@ Route::inertia('/', 'welcome')->name('home');
 Route::view('/privacy-policy', 'privacy-policy')->name('privacy-policy');
 
 Route::view('/delete-account', 'delete-account')->name('delete-account');
+
+Route::post('/delete-account', function (Request $request) {
+    $validated = $request->validate([
+        'student_number' => ['required', 'string', 'regex:/^\d{2}-\d{6}$/'],
+        'email'          => ['required', 'email'],
+        'password'       => ['required', 'string'],
+    ]);
+
+    $user = User::with('student')
+        ->where('email', trim($validated['email']))
+        ->whereHas('student', fn ($q) => $q->where('student_number', trim($validated['student_number'])))
+        ->first();
+
+    if (!$user || !Hash::check($validated['password'], $user->password)) {
+        return back()
+            ->withInput($request->only('student_number', 'email'))
+            ->withErrors([
+                'credentials' => 'The student number, email address, or password did not match an active student account.',
+            ]);
+    }
+
+    if (!in_array($user->role, ['student', 'organizer'], true)) {
+        return back()->withErrors([
+            'credentials' => 'Administrator accounts must be managed through the institutional admin panel.',
+        ]);
+    }
+
+    ApiAuthController::permanentlyDeleteStudentAccount($user);
+
+    return back()->with(
+        'status',
+        'Your 4ttend account, facial biometric data, and associated personal records have been permanently deleted.'
+    );
+})->middleware('throttle:5,1')->name('delete-account.submit');
 
 // =========================================================================
 // GUEST REGISTRATION ROUTES
@@ -238,7 +275,7 @@ Route::middleware(['auth', 'verified', EnsurePasswordIsChanged::class])->group(f
 require __DIR__.'/settings.php';
 
 // Mobile Bridge Route
-Route::get('/mobile/register/verify-face/{user}', function (Request $request, \App\Models\User $user) {
+Route::get('/mobile/register/verify-face/{user}', function (Request $request, User $user) {
     abort_unless($user->role === 'student' && $user->student, 403);
     Auth::login($user);
     $request->session()->regenerate();

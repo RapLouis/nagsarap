@@ -115,9 +115,27 @@ class AuthController extends Controller
             ], 422);
         }
 
+        self::permanentlyDeleteStudentAccount($user);
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Your account and associated data have been permanently deleted.',
+        ]);
+    }
+
+    /**
+     * Shared transactional purge used by both the mobile API and public web deletion form.
+     */
+    public static function permanentlyDeleteStudentAccount(User $user): void
+    {
         $student = $user->student;
         $studentId = $student?->student_id ?? $user->student_id;
-        $photoPath = $student?->face_photo_path;
+
+        $candidatePaths = array_filter([
+            $student?->face_photo_path,
+            $student?->form5_path ?? null,
+            $student?->cor_path ?? null,
+        ]);
 
         DB::transaction(function () use ($user, $student, $studentId) {
             $user->tokens()->delete();
@@ -134,14 +152,18 @@ class AuthController extends Controller
             }
         });
 
-        if ($photoPath && Storage::disk('private')->exists($photoPath)) {
-            Storage::disk('private')->delete($photoPath);
+        foreach ($candidatePaths as $rawPath) {
+            $normalized = ltrim(str_replace(['/storage/', 'storage/'], '', (string) $rawPath), '/');
+            if ($normalized === '') {
+                continue;
+            }
+            foreach (['private', 'public'] as $diskName) {
+                $disk = Storage::disk($diskName);
+                if ($disk->exists($normalized)) {
+                    $disk->delete($normalized);
+                }
+            }
         }
-
-        return response()->json([
-            'success' => true,
-            'message' => 'Your account and associated data have been permanently deleted.',
-        ]);
     }
 
     private function userPayload(User $user): array
